@@ -1,8 +1,9 @@
 #!/bin/bash
 
-# EUserv 自动续期一键部署脚本 V2.2
+# EUserv 自动续期一键部署与管理脚本 V2.3
 # 支持 Docker 和本地 Python 两种运行模式，可自由切换
-# 支持多账号配置（与 euser_renew.py 变量名完全兼容）
+# 支持任意数量多账号配置（与 euser_renew.py 环境变量完全兼容）
+# 安装与日常管理（dj 命令）共用同一套核心逻辑，避免双份代码分叉
 
 # 颜色定义
 RED='\033[0;31m'
@@ -11,13 +12,15 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-# 配置文件路径
+# 路径与常量定义
 INSTALL_DIR="/opt/euserv_renew"
 CONFIG_FILE="${INSTALL_DIR}/config.env"
 SERVICE_NAME="euserv-renew"
 COMPOSE_FILE="${INSTALL_DIR}/docker-compose.yml"
+MANAGE_SCRIPT="${INSTALL_DIR}/manage.sh"
 COMMAND_LINK="/usr/local/bin/dj"
 MODE_FILE="${INSTALL_DIR}/.run_mode"
+PYTHON_BIN_FILE="${INSTALL_DIR}/.python_bin"
 GITHUB_REPO="https://raw.githubusercontent.com/dufei511/euserv_py/main"
 
 PYTHON_TARGET="3.12"
@@ -30,210 +33,35 @@ print_error()   { echo -e "${RED}[ERROR]${NC} $1"; }
 
 check_root() {
     if [[ $EUID -ne 0 ]]; then
-        print_error "此脚本必须以root权限运行"
+        print_error "此脚本必须以 root 权限运行"
         exit 1
     fi
 }
 
 get_run_mode() {
-    [ -f "${MODE_FILE}" ] && cat ${MODE_FILE} || echo "none"
+    [[ -f "${MODE_FILE}" ]] && cat "${MODE_FILE}" || echo "none"
 }
 
 set_run_mode() {
-    echo "$1" > ${MODE_FILE}
+    echo "$1" > "${MODE_FILE}"
 }
 
-create_directories() {
-    print_info "创建项目目录..."
-    mkdir -p ${INSTALL_DIR}/{logs,config,cookies}
-    print_success "目录创建完成"
-}
-
-download_scripts() {
-    print_info "下载EUserv续期脚本和依赖文件..."
-    if curl -fsSL ${GITHUB_REPO}/euser_renew.py -o ${INSTALL_DIR}/euser_renew.py; then
-        chmod +x ${INSTALL_DIR}/euser_renew.py
-        print_success "主脚本下载成功"
-    else
-        print_error "主脚本下载失败，请检查网络连接或GitHub是否可访问"
-        exit 1
-    fi
-    if curl -fsSL ${GITHUB_REPO}/requirements.txt -o ${INSTALL_DIR}/requirements.txt; then
-        print_success "requirements.txt 下载成功"
-    else
-        print_warning "requirements.txt 下载失败，将使用默认依赖列表"
-        cat > ${INSTALL_DIR}/requirements.txt <<'EOF'
-requests
-beautifulsoup4
-lxml
-python-dotenv
-ddddocr
-pillow
-imap-tools
-numpy
-EOF
-    fi
-}
-
-# -------------------------------------------------------
-# 变量名后缀规则（与 euser_renew.py 完全一致）：
-#   账号1 → 无后缀: EUSERV_EMAIL / EUSERV_PASSWORD / EMAIL_PASS / EMAIL_PIN(可选)
-#   账号2 → 后缀2:  EUSERV_EMAIL2 / EUSERV_PASSWORD2 / EMAIL_PASS2 / EMAIL_PIN2(可选)
-#   账号N → 后缀N
-#   IMAP_SERV 已废弃，IMAP 地址由 euser_renew.py 根据 EMAIL_PIN（或 EUSERV_EMAIL）自动推断
-# -------------------------------------------------------
-_suffix() {
-    # 账号1返回空字符串，账号2+返回数字
-    local idx=$1
-    [[ "$idx" -eq 1 ]] && echo "" || echo "$idx"
-}
-
-# 从配置文件读取当前账号总数
-_count_accounts() {
-    local max=0
-    # 账号1无后缀
-    grep -q "^EUSERV_EMAIL=" "${CONFIG_FILE}" 2>/dev/null && max=1
-    # 账号2..20
-    for i in $(seq 2 20); do
-        grep -q "^EUSERV_EMAIL${i}=" "${CONFIG_FILE}" 2>/dev/null && max=$i
-    done
-    echo "$max"
-}
-
-# -------------------------------------------------------
-# 首次安装：录入多账号
-# -------------------------------------------------------
-configure_env() {
-    print_info "配置账号信息..."
-    echo ""
-
-    accounts=()   # 每个元素: "email|password|pin_email|pin_pass"
-    account_index=1
-
-    print_info "=== EUserv 账号配置（支持多个账号，每个账号有独立的收件邮箱）==="
-    echo ""
-
-    while true; do
-        print_info "--- 账号 #${account_index} ---"
-        read -p "  EUserv 登录邮箱: " acc_email
-        read -sp "  EUserv 登录密码: " acc_password
-        echo ""
-        read -p "  接收PIN的邮箱 (直接回车则与登录邮箱相同): " acc_pin_email
-        acc_pin_email="${acc_pin_email:-}"
-        read -sp "  接收PIN邮箱的应用专用密码: " acc_pin_pass
-        echo ""
-
-        if [[ -z "$acc_email" || -z "$acc_password" || -z "$acc_pin_pass" ]]; then
-            print_warning "必填项不能为空，请重新输入"
-            continue
+get_python_path() {
+    if [[ -f "${PYTHON_BIN_FILE}" ]]; then
+        local saved_bin
+        saved_bin=$(cat "${PYTHON_BIN_FILE}")
+        if [[ -n "$saved_bin" ]] && command -v "$saved_bin" &>/dev/null; then
+            command -v "$saved_bin"
+            return
         fi
-
-        accounts+=("${acc_email}|${acc_password}|${acc_pin_email}|${acc_pin_pass}")
-        account_index=$((account_index + 1))
-
-        echo ""
-        read -p "  是否继续添加下一个账号? (y/N): " add_more
-        [[ "$add_more" != "y" && "$add_more" != "Y" ]] && break
-        echo ""
-    done
-
-    echo ""
-    print_info "共录入 ${#accounts[@]} 个账号"
-
-    echo ""
-    print_info "=== 可选项：推送通知配置（不需要可直接回车跳过）==="
-    read -p "Telegram Bot Token (可选): " tg_bot_token
-    read -p "Telegram Chat ID (可选): " tg_chat_id
-    read -p "Bark推送URL (可选): " bark_url
-    echo ""
-
-    # 写配置文件
-    cat > ${CONFIG_FILE} <<EOF
-# EUserv 多账号配置
-# 账号1无数字后缀，账号2起追加数字: EUSERV_EMAIL2, EUSERV_EMAIL3 ...
-# EMAIL_PIN 为可选项，未填写时 PIN 发送到登录邮箱；IMAP 地址由脚本自动推断，无需配置
-
-EOF
-
-    local idx=1
-    for entry in "${accounts[@]}"; do
-        IFS='|' read -r e p pin_e pin_p <<< "$entry"
-        local sfx
-        [[ "$idx" -eq 1 ]] && sfx="" || sfx="$idx"
-        cat >> ${CONFIG_FILE} <<EOF
-# 账号 $idx
-EUSERV_EMAIL${sfx}=${e}
-EUSERV_PASSWORD${sfx}=${p}
-EMAIL_PASS${sfx}=${pin_p}
-EOF
-        # EMAIL_PIN 仅在与登录邮箱不同时写入
-        if [[ -n "$pin_e" && "$pin_e" != "$e" ]]; then
-            echo "EMAIL_PIN${sfx}=${pin_e}" >> ${CONFIG_FILE}
+    fi
+    for bin in python3.12 python3.11 python3.10 python3; do
+        if command -v "$bin" &>/dev/null; then
+            command -v "$bin"
+            return
         fi
-        echo "" >> ${CONFIG_FILE}
-        idx=$((idx + 1))
     done
-
-    cat >> ${CONFIG_FILE} <<EOF
-# 推送通知配置（可选）
-EOF
-    [ -n "$tg_bot_token" ] && echo "TG_BOT_TOKEN=${tg_bot_token}" >> ${CONFIG_FILE}
-    [ -n "$tg_chat_id" ]   && echo "TG_CHAT_ID=${tg_chat_id}"     >> ${CONFIG_FILE}
-    [ -n "$bark_url" ]     && echo "BARK_URL=${bark_url}"          >> ${CONFIG_FILE}
-
-    chmod 600 ${CONFIG_FILE}
-    print_success "环境变量配置完成（共 ${#accounts[@]} 个账号）"
-}
-
-create_dockerfile() {
-    print_info "创建Dockerfile..."
-    cat > ${INSTALL_DIR}/Dockerfile <<'EOF'
-FROM python:3.12-slim
-
-RUN mkdir -p /app && chmod 777 /app
-WORKDIR /app
-
-COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt
-
-ENV TZ=Asia/Shanghai
-RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
-
-COPY euser_renew.py /app/
-COPY config.env /app/
-
-CMD ["python", "/app/euser_renew.py"]
-EOF
-    print_success "Dockerfile创建完成"
-}
-
-create_docker_compose() {
-    local run_hour=$1
-    print_info "创建docker-compose配置..."
-    cat > ${COMPOSE_FILE} <<EOF
-services:
-  euserv-renew:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: euserv-renew
-    restart: "no"
-    env_file:
-      - config.env
-    volumes:
-      - ./logs:/app/logs
-      - ./cookies:/app/cookies
-      - ./config.env:/app/config.env:ro
-      - ./euser_renew.py:/app/euser_renew.py:ro
-    environment:
-      - TZ=Asia/Shanghai
-      - RUN_HOUR=${run_hour}
-    security_opt:
-      - no-new-privileges:true
-    labels:
-      - "euserv.schedule=${run_hour}"
-EOF
-    print_success "docker-compose配置创建完成"
+    echo "/usr/bin/${PYTHON_BIN_NAME}"
 }
 
 get_compose_cmd() {
@@ -246,126 +74,456 @@ get_compose_cmd() {
     fi
 }
 
-install_docker() {
-    print_info "安装Docker环境..."
-    if ! command -v docker &> /dev/null; then
-        print_info "Docker未安装，正在安装..."
-        curl -fsSL https://get.docker.com | bash
-        systemctl enable docker
-        systemctl start docker
-        print_success "Docker安装完成"
+create_directories() {
+    print_info "创建项目目录..."
+    mkdir -p "${INSTALL_DIR}"/{cookies,config}
+    chmod 700 "${INSTALL_DIR}"
+    print_success "目录创建完成"
+}
+
+download_scripts() {
+    print_info "下载 EUserv 续期脚本和依赖文件..."
+    if curl -fsSL "${GITHUB_REPO}/euser_renew.py" -o "${INSTALL_DIR}/euser_renew.py.tmp"; then
+        mv "${INSTALL_DIR}/euser_renew.py.tmp" "${INSTALL_DIR}/euser_renew.py"
+        chmod +x "${INSTALL_DIR}/euser_renew.py"
+        print_success "主脚本下载成功"
     else
-        print_success "Docker已安装"
+        rm -f "${INSTALL_DIR}/euser_renew.py.tmp"
+        print_error "主脚本下载失败，请检查网络连接或 GitHub 是否可访问"
+        return 1
     fi
-    if ! docker compose version &> /dev/null && ! command -v docker-compose &> /dev/null; then
-        print_info "Docker Compose未安装，正在安装..."
-        curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" \
-            -o /usr/local/bin/docker-compose
-        chmod +x /usr/local/bin/docker-compose
-        print_success "Docker Compose安装完成"
+
+    if curl -fsSL "${GITHUB_REPO}/requirements.txt" -o "${INSTALL_DIR}/requirements.txt.tmp"; then
+        mv "${INSTALL_DIR}/requirements.txt.tmp" "${INSTALL_DIR}/requirements.txt"
+        print_success "requirements.txt 下载成功"
     else
-        print_success "Docker Compose已安装"
+        rm -f "${INSTALL_DIR}/requirements.txt.tmp"
+        print_warning "requirements.txt 下载失败，将写入与仓库一致的固定版本依赖列表"
+        cat > "${INSTALL_DIR}/requirements.txt" <<'EOF'
+ddddocr==1.5.6
+Pillow==12.1.0
+requests==2.32.5
+beautifulsoup4==4.14.3
+lxml==6.0.2
+imap-tools
+python-dotenv
+numpy==1.26.4
+EOF
     fi
 }
 
-install_python() {
-    print_info "检测Python环境..."
+# -------------------------------------------------------
+# 安全读写 config.env 工具函数（使用 ENVIRON + awk 字面匹配，完全免疫 | / & \ $ 等特殊字符）
+# 变量名后缀规则（与 euser_renew.py 完全一致）：
+#   账号1 → 无后缀: EUSERV_EMAIL / EUSERV_PASSWORD / EMAIL_PASS(可选) / EMAIL_PIN(可选) / IMAP_SERVER(可选)
+#   账号N → 后缀N:  EUSERV_EMAILN / EUSERV_PASSWORDN / ...
+# -------------------------------------------------------
+_suffix() {
+    local idx=$1
+    [[ "$idx" -eq 1 ]] && echo "" || echo "$idx"
+}
 
-    EXISTING_PYTHON=""
-    EXISTING_VER_MINOR=0
+# 动态统计配置文件中连续配置的账号数（无数量上限）
+_count_accounts() {
+    [[ ! -f "${CONFIG_FILE}" ]] && echo "0" && return
+    awk '
+        /^EUSERV_EMAIL=/ { has[1] = 1 }
+        /^EUSERV_EMAIL[0-9]+=/ {
+            line = $0
+            sub(/^EUSERV_EMAIL/, "", line)
+            sub(/=.*/, "", line)
+            idx = line + 0
+            if (idx >= 2) has[idx] = 1
+        }
+        END {
+            n = 0
+            while (has[n + 1]) n++
+            print n
+        }
+    ' "${CONFIG_FILE}"
+}
+
+# 读取指定完整键的值
+_get_raw_key() {
+    local key=$1
+    [[ ! -f "${CONFIG_FILE}" ]] && return
+    KEY="$key" awk '
+        BEGIN { prefix = ENVIRON["KEY"] "="; plen = length(prefix) }
+        index($0, prefix) == 1 { val = substr($0, plen + 1) }
+        END { if (val != "") print val }
+    ' "${CONFIG_FILE}"
+}
+
+# 设置指定完整键的值（原子替换并保持 600 权限）
+_set_raw_key() {
+    local key=$1
+    local value=$2
+    touch "${CONFIG_FILE}"
+    chmod 600 "${CONFIG_FILE}"
+    KEY="$key" VAL="$value" awk '
+        BEGIN { prefix = ENVIRON["KEY"] "="; found = 0 }
+        index($0, prefix) == 1 {
+            if (!found) {
+                print prefix ENVIRON["VAL"]
+                found = 1
+            }
+            next
+        }
+        { print }
+        END {
+            if (!found) print prefix ENVIRON["VAL"]
+        }
+    ' "${CONFIG_FILE}" > "${CONFIG_FILE}.tmp" \
+        && chmod 600 "${CONFIG_FILE}.tmp" \
+        && mv "${CONFIG_FILE}.tmp" "${CONFIG_FILE}"
+}
+
+# 删除指定完整键
+_delete_raw_key() {
+    local key=$1
+    [[ ! -f "${CONFIG_FILE}" ]] && return
+    KEY="$key" awk '
+        BEGIN { prefix = ENVIRON["KEY"] "=" }
+        index($0, prefix) == 1 { next }
+        { print }
+    ' "${CONFIG_FILE}" > "${CONFIG_FILE}.tmp" \
+        && chmod 600 "${CONFIG_FILE}.tmp" \
+        && mv "${CONFIG_FILE}.tmp" "${CONFIG_FILE}"
+}
+
+_get_field() {
+    local prefix=$1 idx=$2
+    local sfx
+    sfx=$(_suffix "$idx")
+    _get_raw_key "${prefix}${sfx}"
+}
+
+_set_field() {
+    local prefix=$1 idx=$2 value=$3
+    local sfx
+    sfx=$(_suffix "$idx")
+    _set_raw_key "${prefix}${sfx}" "$value"
+}
+
+_delete_account_fields() {
+    local idx=$1
+    local sfx
+    sfx=$(_suffix "$idx")
+    for prefix in EUSERV_EMAIL EUSERV_PASSWORD EMAIL_PASS EMAIL_PIN IMAP_SERVER; do
+        _delete_raw_key "${prefix}${sfx}"
+    done
+    if [[ -f "${CONFIG_FILE}" ]]; then
+        IDX="$idx" awk '
+            $0 == "# 账号 " ENVIRON["IDX"] { next }
+            { print }
+        ' "${CONFIG_FILE}" > "${CONFIG_FILE}.tmp" \
+            && chmod 600 "${CONFIG_FILE}.tmp" \
+            && mv "${CONFIG_FILE}.tmp" "${CONFIG_FILE}"
+    fi
+}
+
+_rename_account() {
+    local from=$1 to=$2
+    local sfx_from sfx_to
+    sfx_from=$(_suffix "$from")
+    sfx_to=$(_suffix "$to")
+    for prefix in EUSERV_EMAIL EUSERV_PASSWORD EMAIL_PASS EMAIL_PIN IMAP_SERVER; do
+        local old_key="${prefix}${sfx_from}"
+        local new_key="${prefix}${sfx_to}"
+        local val
+        val=$(_get_raw_key "$old_key")
+        _delete_raw_key "$old_key"
+        if [[ -n "$val" ]]; then
+            _set_raw_key "$new_key" "$val"
+        fi
+    done
+    if [[ -f "${CONFIG_FILE}" ]]; then
+        FROM="$from" TO="$to" awk '
+            $0 == "# 账号 " ENVIRON["FROM"] { print "# 账号 " ENVIRON["TO"]; next }
+            { print }
+        ' "${CONFIG_FILE}" > "${CONFIG_FILE}.tmp" \
+            && chmod 600 "${CONFIG_FILE}.tmp" \
+            && mv "${CONFIG_FILE}.tmp" "${CONFIG_FILE}"
+    fi
+}
+
+# -------------------------------------------------------
+# 首次安装：录入多账号
+# -------------------------------------------------------
+configure_env() {
+    print_info "配置账号信息..."
+    echo ""
+
+    local -a acc_emails=()
+    local -a acc_passwords=()
+    local -a acc_pin_emails=()
+    local -a acc_pin_passes=()
+    local account_index=1
+
+    print_info "=== EUserv 账号配置（支持任意多个账号）==="
+    echo ""
+
+    while true; do
+        print_info "--- 账号 #${account_index} ---"
+        local acc_email acc_password acc_pin_email acc_pin_pass
+        read -rp "  EUserv 登录邮箱: " acc_email
+        read -rsp "  EUserv 登录密码: " acc_password
+        echo ""
+        read -rp "  接收PIN的邮箱 (直接回车则与登录邮箱相同): " acc_pin_email
+        read -rsp "  接收PIN邮箱的IMAP/应用专用密码 (直接回车则与登录密码相同): " acc_pin_pass
+        echo ""
+
+        if [[ -z "$acc_email" || -z "$acc_password" ]]; then
+            print_warning "登录邮箱和登录密码不能为空，请重新输入"
+            continue
+        fi
+
+        acc_emails+=("$acc_email")
+        acc_passwords+=("$acc_password")
+        acc_pin_emails+=("$acc_pin_email")
+        acc_pin_passes+=("$acc_pin_pass")
+        account_index=$((account_index + 1))
+
+        echo ""
+        local add_more
+        read -rp "  是否继续添加下一个账号? (y/N): " add_more
+        [[ "$add_more" != "y" && "$add_more" != "Y" ]] && break
+        echo ""
+    done
+
+    local total=${#acc_emails[@]}
+    echo ""
+    print_info "共录入 ${total} 个账号"
+
+    echo ""
+    print_info "=== 可选项：推送通知配置（不需要可直接回车跳过）==="
+    local tg_bot_token tg_chat_id bark_url
+    read -rp "Telegram Bot Token (可选): " tg_bot_token
+    read -rp "Telegram Chat ID (可选): " tg_chat_id
+    read -rp "Bark 推送 URL (可选): " bark_url
+    echo ""
+
+    cat > "${CONFIG_FILE}" <<'EOF'
+# EUserv 多账号配置
+# 账号1无数字后缀，账号2起追加数字: EUSERV_EMAIL2, EUSERV_EMAIL3 ...
+# EMAIL_PIN / EMAIL_PASS / IMAP_SERVER 均为可选项；IMAP 地址默认自动推断
+EOF
+    chmod 600 "${CONFIG_FILE}"
+
+    local i
+    for ((i = 0; i < total; i++)); do
+        local idx=$((i + 1))
+        local sfx
+        sfx=$(_suffix "$idx")
+        echo "" >> "${CONFIG_FILE}"
+        echo "# 账号 ${idx}" >> "${CONFIG_FILE}"
+        _set_raw_key "EUSERV_EMAIL${sfx}" "${acc_emails[$i]}"
+        _set_raw_key "EUSERV_PASSWORD${sfx}" "${acc_passwords[$i]}"
+        if [[ -n "${acc_pin_passes[$i]}" ]]; then
+            _set_raw_key "EMAIL_PASS${sfx}" "${acc_pin_passes[$i]}"
+        fi
+        if [[ -n "${acc_pin_emails[$i]}" && "${acc_pin_emails[$i]}" != "${acc_emails[$i]}" ]]; then
+            _set_raw_key "EMAIL_PIN${sfx}" "${acc_pin_emails[$i]}"
+        fi
+    done
+
+    echo "" >> "${CONFIG_FILE}"
+    echo "# 推送通知配置（可选）" >> "${CONFIG_FILE}"
+    [[ -n "$tg_bot_token" ]] && _set_raw_key "TG_BOT_TOKEN" "$tg_bot_token"
+    [[ -n "$tg_chat_id" ]]   && _set_raw_key "TG_CHAT_ID" "$tg_chat_id"
+    [[ -n "$bark_url" ]]     && _set_raw_key "BARK_URL" "$bark_url"
+
+    chmod 600 "${CONFIG_FILE}"
+    print_success "环境变量配置完成（共 ${total} 个账号）"
+}
+
+# -------------------------------------------------------
+# Docker 与本地 Python 环境及定时任务配置
+# -------------------------------------------------------
+create_dockerfile() {
+    print_info "创建 Dockerfile..."
+    cat > "${INSTALL_DIR}/Dockerfile" <<'EOF'
+FROM python:3.12-slim
+
+RUN mkdir -p /app/cookies
+WORKDIR /app
+
+COPY requirements.txt /app/
+RUN pip install --no-cache-dir -r requirements.txt
+
+ENV TZ=Asia/Shanghai
+RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
+
+COPY euser_renew.py /app/
+
+CMD ["python", "/app/euser_renew.py"]
+EOF
+    print_success "Dockerfile 创建完成（敏感配置仅在运行时通过 env_file 注入，不打包进镜像层）"
+}
+
+create_docker_compose() {
+    local run_hour=$1
+    print_info "创建 docker-compose 配置..."
+    cat > "${COMPOSE_FILE}" <<EOF
+services:
+  euserv-renew:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: euserv-renew
+    restart: "no"
+    env_file:
+      - config.env
+    volumes:
+      - ./cookies:/app/cookies
+      - ./euser_renew.py:/app/euser_renew.py:ro
+    environment:
+      - TZ=Asia/Shanghai
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - "euserv.schedule=${run_hour}"
+EOF
+    print_success "docker-compose 配置创建完成"
+}
+
+install_docker() {
+    print_info "检查 Docker 环境..."
+    if ! command -v docker &>/dev/null; then
+        print_info "Docker 未安装，正在安装..."
+        curl -fsSL https://get.docker.com | bash
+        systemctl enable docker
+        systemctl start docker
+        print_success "Docker 安装完成"
+    else
+        print_success "Docker 已安装"
+    fi
+    if ! docker compose version &>/dev/null && ! command -v docker-compose &>/dev/null; then
+        print_info "Docker Compose 未安装，正在安装..."
+        curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" \
+            -o /usr/local/bin/docker-compose
+        chmod +x /usr/local/bin/docker-compose
+        print_success "Docker Compose 安装完成"
+    else
+        print_success "Docker Compose 已安装"
+    fi
+}
+
+_do_install_python312() {
+    # shellcheck disable=SC1091
+    . /etc/os-release 2>/dev/null
+    local os_id="${ID:-unknown}"
+    local os_codename="${VERSION_CODENAME:-$(lsb_release -cs 2>/dev/null || echo "unknown")}"
+    print_info "系统: ${os_id} ${os_codename}"
+    apt-get update -qq 2>/dev/null || true
+
+    if apt-get install -y python3.12 python3-pip 2>/dev/null; then
+        apt-get install -y python3.12-distutils 2>/dev/null || true
+        PYTHON_BIN_NAME="python3.12"
+        print_success "Python 3.12 安装完成（系统源）"
+        return 0
+    fi
+    if [[ "$os_id" == "ubuntu" ]]; then
+        apt-get install -y software-properties-common -qq
+        add-apt-repository -y ppa:deadsnakes/ppa
+        apt-get update -qq
+        if apt-get install -y python3.12 python3.12-distutils python3.12-venv python3-pip; then
+            PYTHON_BIN_NAME="python3.12"
+            print_success "Python 3.12 安装完成（deadsnakes）"
+            return 0
+        fi
+    fi
+    if [[ "$os_id" == "debian" ]]; then
+        echo "deb http://deb.debian.org/debian ${os_codename}-backports main" \
+            > /etc/apt/sources.list.d/backports.list
+        apt-get update -qq
+        if apt-get install -y -t "${os_codename}-backports" python3.12 python3-pip 2>/dev/null; then
+            apt-get install -y -t "${os_codename}-backports" python3.12-distutils 2>/dev/null || true
+            PYTHON_BIN_NAME="python3.12"
+            print_success "Python 3.12 安装完成（backports）"
+            return 0
+        fi
+    fi
+    print_error "无法自动安装 Python 3.12，建议改用 Docker 模式"
+    return 1
+}
+
+install_python() {
+    print_info "检测 Python 环境..."
+
+    local existing_python=""
+    local existing_ver_minor=0
 
     for bin in python3.12 python3.11 python3.10 python3 python; do
         if command -v "$bin" &>/dev/null; then
+            local _ver _major _minor
             _ver=$("$bin" -c "import sys; print('{}.{}'.format(*sys.version_info[:2]))" 2>/dev/null)
             _major=$(echo "$_ver" | cut -d. -f1)
             _minor=$(echo "$_ver" | cut -d. -f2)
-            if [[ "$_major" == "3" ]]; then
-                EXISTING_PYTHON="$bin"
-                EXISTING_VER_MINOR="$_minor"
+            if [[ "$_major" == "3" && "$_minor" -ge 10 && "$_minor" -le 12 ]]; then
+                existing_python="$bin"
+                existing_ver_minor="$_minor"
                 break
             fi
         fi
     done
 
-    if [[ -n "$EXISTING_PYTHON" ]]; then
-        if [[ "$EXISTING_VER_MINOR" -ge 13 ]]; then
-            print_error "当前 Python 版本过高（3.${EXISTING_VER_MINOR}），续期脚本仅支持 3.12 及以下"
-            print_error "请改用 Docker 模式"
-            exit 1
-        fi
-        print_success "Python 3.${EXISTING_VER_MINOR} 符合要求，跳过安装"
-        PYTHON_BIN_NAME="$EXISTING_PYTHON"
+    if [[ -n "$existing_python" ]]; then
+        print_success "检测到兼容版本 Python 3.${existing_ver_minor} (${existing_python})，跳过安装"
+        PYTHON_BIN_NAME="$existing_python"
     else
-        _do_install_python312
+        _do_install_python312 || exit 1
     fi
 
-    if ! command -v ${PYTHON_BIN_NAME} &>/dev/null; then
+    if ! command -v "${PYTHON_BIN_NAME}" &>/dev/null; then
         print_error "Python 安装失败，请改用 Docker 模式"
         exit 1
     fi
 
-    if ! ${PYTHON_BIN_NAME} -m pip --version &>/dev/null 2>&1; then
+    echo "${PYTHON_BIN_NAME}" > "${PYTHON_BIN_FILE}"
+
+    if ! "${PYTHON_BIN_NAME}" -m pip --version &>/dev/null 2>&1; then
         apt-get install -y python3-pip -qq 2>/dev/null || \
-        curl -fsSL https://bootstrap.pypa.io/get-pip.py | ${PYTHON_BIN_NAME}
+        curl -fsSL https://bootstrap.pypa.io/get-pip.py | "${PYTHON_BIN_NAME}"
     fi
 
-    if [ -f "${INSTALL_DIR}/requirements.txt" ]; then
-        ${PYTHON_BIN_NAME} -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
-        || ${PYTHON_BIN_NAME} -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
-           --break-system-packages
-        print_success "Python依赖安装完成"
+    if [[ -f "${INSTALL_DIR}/requirements.txt" ]]; then
+        "${PYTHON_BIN_NAME}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
+        || "${PYTHON_BIN_NAME}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" --break-system-packages
+        print_success "Python 依赖安装完成"
     else
         print_error "requirements.txt 不存在"
         exit 1
     fi
-    print_success "Python路径: $(command -v ${PYTHON_BIN_NAME})"
+    print_success "Python 路径: $(get_python_path)"
 }
 
-_do_install_python312() {
-    . /etc/os-release 2>/dev/null
-    OS_ID="${ID:-unknown}"
-    OS_CODENAME="${VERSION_CODENAME:-$(lsb_release -cs 2>/dev/null || echo "unknown")}"
-    print_info "系统: ${OS_ID} ${OS_CODENAME}"
-    apt-get update -qq 2>/dev/null || true
+write_systemd_timer() {
+    local run_hour=$1
+    cat > "/etc/systemd/system/${SERVICE_NAME}.timer" <<EOF
+[Unit]
+Description=EUserv Auto Renew Timer
+Requires=${SERVICE_NAME}.service
 
-    if apt-get install -y python3.12 python3-pip 2>/dev/null; then
-        apt-get install -y python3.12-distutils 2>/dev/null || true
-        PYTHON_BIN_NAME="python3.12"; print_success "Python 3.12 安装完成（系统源）"; return 0
-    fi
-    if [[ "$OS_ID" == "ubuntu" ]]; then
-        apt-get install -y software-properties-common -qq
-        add-apt-repository -y ppa:deadsnakes/ppa; apt-get update -qq
-        if apt-get install -y python3.12 python3.12-distutils python3.12-venv python3-pip; then
-            PYTHON_BIN_NAME="python3.12"; print_success "Python 3.12 安装完成（deadsnakes）"; return 0
-        fi
-    fi
-    if [[ "$OS_ID" == "debian" ]]; then
-        echo "deb http://deb.debian.org/debian ${OS_CODENAME}-backports main" \
-            > /etc/apt/sources.list.d/backports.list
-        apt-get update -qq
-        if apt-get install -y -t "${OS_CODENAME}-backports" python3.12 python3-pip 2>/dev/null; then
-            apt-get install -y -t "${OS_CODENAME}-backports" python3.12-distutils 2>/dev/null || true
-            PYTHON_BIN_NAME="python3.12"; print_success "Python 3.12 安装完成（backports）"; return 0
-        fi
-    fi
-    print_error "无法安装 Python 3.12，建议改用 Docker 模式"
-    exit 1
-}
+[Timer]
+OnCalendar=*-*-* ${run_hour}:00:00
+Persistent=true
 
-get_python_path() {
-    command -v ${PYTHON_BIN_NAME} 2>/dev/null || echo "/usr/bin/${PYTHON_BIN_NAME}"
+[Install]
+WantedBy=timers.target
+EOF
 }
 
 setup_docker_cron() {
     local run_hour=$1
     local compose_cmd
     compose_cmd=$(get_compose_cmd)
-    print_info "首次构建 Docker 镜像..."
-    (cd ${INSTALL_DIR} && ${compose_cmd} -f ${COMPOSE_FILE} build)
-    cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
+    print_info "构建 Docker 镜像..."
+    (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" build)
+    cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=EUserv Auto Renew Service (Docker)
-After=docker.service
+After=docker.service network-online.target
 Requires=docker.service
 
 [Service]
@@ -378,32 +536,22 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 EOF
-    cat > /etc/systemd/system/${SERVICE_NAME}.timer <<EOF
-[Unit]
-Description=EUserv Auto Renew Timer
-Requires=${SERVICE_NAME}.service
-
-[Timer]
-OnCalendar=*-*-* ${run_hour}:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
+    write_systemd_timer "$run_hour"
     systemctl daemon-reload
-    systemctl enable ${SERVICE_NAME}.timer
-    systemctl start ${SERVICE_NAME}.timer
-    print_success "Docker模式定时任务设置完成（每天 ${run_hour}:00）"
+    systemctl enable "${SERVICE_NAME}.timer"
+    systemctl restart "${SERVICE_NAME}.timer"
+    print_success "Docker 模式定时任务设置完成（每天 ${run_hour}:00）"
 }
 
 setup_python_cron() {
     local run_hour=$1
     local python_path
     python_path=$(get_python_path)
-    cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
+    cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
-Description=EUserv Auto Renew Service (Python ${PYTHON_TARGET})
-After=network.target
+Description=EUserv Auto Renew Service (Python)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -417,245 +565,216 @@ User=root
 [Install]
 WantedBy=multi-user.target
 EOF
-    cat > /etc/systemd/system/${SERVICE_NAME}.timer <<EOF
-[Unit]
-Description=EUserv Auto Renew Timer
-Requires=${SERVICE_NAME}.service
-
-[Timer]
-OnCalendar=*-*-* ${run_hour}:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
+    write_systemd_timer "$run_hour"
     systemctl daemon-reload
-    systemctl enable ${SERVICE_NAME}.timer
-    systemctl start ${SERVICE_NAME}.timer
-    print_success "Python模式定时任务设置完成（每天 ${run_hour}:00）"
+    systemctl enable "${SERVICE_NAME}.timer"
+    systemctl restart "${SERVICE_NAME}.timer"
+    print_success "Python 模式定时任务设置完成（每天 ${run_hour}:00）"
+}
+
+# 实时输出 Python systemd oneshot 执行日志
+run_python_service_with_live_logs() {
+    journalctl -u "${SERVICE_NAME}.service" -f -n 0 --no-pager &
+    local log_pid=$!
+    systemctl start "${SERVICE_NAME}.service"
+    local exit_code=$?
+    sleep 1
+    kill "$log_pid" 2>/dev/null
+    wait "$log_pid" 2>/dev/null
+    return $exit_code
+}
+
+install_command_link() {
+    print_info "配置快捷管理命令 dj..."
+    if [[ -f "$0" ]] && grep -q "EUserv 自动续期一键部署与管理脚本" "$0" 2>/dev/null; then
+        if [[ "$(realpath "$0" 2>/dev/null)" != "$(realpath "${MANAGE_SCRIPT}" 2>/dev/null)" ]]; then
+            cp "$0" "${MANAGE_SCRIPT}"
+        fi
+    else
+        curl -fsSL "${GITHUB_REPO}/install.sh" -o "${MANAGE_SCRIPT}"
+    fi
+    chmod 700 "${MANAGE_SCRIPT}"
+    ln -sf "${MANAGE_SCRIPT}" "${COMMAND_LINK}"
+    print_success "快捷命令创建完成（终端输入 'dj' 打开管理面板）"
 }
 
 # -------------------------------------------------------
-# 快捷命令 dj（内嵌脚本）
-# -------------------------------------------------------
-create_command() {
-    print_info "创建快捷命令..."
-    cat > ${COMMAND_LINK} <<'SCRIPT_EOF'
-#!/bin/bash
-
-INSTALL_DIR="/opt/euserv_renew"
-COMPOSE_FILE="${INSTALL_DIR}/docker-compose.yml"
-MODE_FILE="${INSTALL_DIR}/.run_mode"
-CONFIG_FILE="${INSTALL_DIR}/config.env"
-PYTHON_BIN="python3.12"
-
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
-print_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
-print_success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
-print_warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
-print_error()   { echo -e "${RED}[ERROR]${NC} $1"; }
-
-get_run_mode() { [ -f "${MODE_FILE}" ] && cat ${MODE_FILE} || echo "unknown"; }
-get_python_path() { command -v ${PYTHON_BIN} 2>/dev/null || echo "/usr/bin/${PYTHON_BIN}"; }
-get_compose_cmd() {
-    if docker compose version &>/dev/null 2>&1; then
-        echo "$(command -v docker) compose"
-    elif command -v docker-compose &>/dev/null 2>&1; then
-        command -v docker-compose
-    else
-        echo "/usr/local/bin/docker-compose"
-    fi
-}
-
-# 统计配置文件中的账号数
-# 规则：账号1=无后缀(EUSERV_EMAIL)，账号N=后缀N(EUSERV_EMAILN)
-_count_accounts() {
-    local max=0
-    grep -q "^EUSERV_EMAIL=" "${CONFIG_FILE}" 2>/dev/null && max=1
-    for i in $(seq 2 20); do
-        grep -q "^EUSERV_EMAIL${i}=" "${CONFIG_FILE}" 2>/dev/null && max=$i
-    done
-    echo "$max"
-}
-
-# 读取第N个账号的某字段（传字段名前缀，如 EUSERV_EMAIL）
-_get_field() {
-    local prefix=$1   # e.g. EUSERV_EMAIL
-    local idx=$2      # e.g. 1
-    local sfx
-    [[ "$idx" -eq 1 ]] && sfx="" || sfx="$idx"
-    grep "^${prefix}${sfx}=" "${CONFIG_FILE}" 2>/dev/null | cut -d= -f2-
-}
-
-# 设置第N个账号的某字段
-_set_field() {
-    local prefix=$1
-    local idx=$2
-    local value=$3
-    local sfx
-    [[ "$idx" -eq 1 ]] && sfx="" || sfx="$idx"
-    local key="${prefix}${sfx}"
-    if grep -q "^${key}=" "${CONFIG_FILE}"; then
-        # 值中可能有特殊字符，用 python 做安全替换
-        python3 -c "
-import re, sys
-key, val, path = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(path) as f: content = f.read()
-content = re.sub(r'^' + re.escape(key) + r'=.*', key + '=' + val, content, flags=re.MULTILINE)
-with open(path, 'w') as f: f.write(content)
-" "$key" "$value" "${CONFIG_FILE}" 2>/dev/null || \
-        sed -i "s|^${key}=.*|${key}=${value}|" "${CONFIG_FILE}"
-    else
-        echo "${key}=${value}" >> "${CONFIG_FILE}"
-    fi
-}
-
-# 删除第N个账号的所有字段
-_delete_account_fields() {
-    local idx=$1
-    local sfx
-    [[ "$idx" -eq 1 ]] && sfx="" || sfx="$idx"
-    for prefix in EUSERV_EMAIL EUSERV_PASSWORD EMAIL_PASS EMAIL_PIN; do
-        sed -i "/^${prefix}${sfx}=/d" "${CONFIG_FILE}"
-        # 删掉上面可能残留的注释行 "# 账号 N"
-        sed -i "/^# 账号 ${idx}$/d" "${CONFIG_FILE}"
-    done
-}
-
-# 把第 from 位的账号所有字段重命名为第 to 位
-_rename_account() {
-    local from=$1 to=$2
-    local sfx_from sfx_to
-    [[ "$from" -eq 1 ]] && sfx_from="" || sfx_from="$from"
-    [[ "$to"   -eq 1 ]] && sfx_to=""   || sfx_to="$to"
-    for prefix in EUSERV_EMAIL EUSERV_PASSWORD EMAIL_PASS EMAIL_PIN; do
-        local old_key="${prefix}${sfx_from}"
-        local new_key="${prefix}${sfx_to}"
-        local val
-        val=$(grep "^${old_key}=" "${CONFIG_FILE}" | cut -d= -f2-)
-        sed -i "/^${old_key}=/d" "${CONFIG_FILE}"
-        echo "${new_key}=${val}" >> "${CONFIG_FILE}"
-    done
-}
-
-show_menu() {
-    clear
-    local mode mode_display acc_count
-    mode=$(get_run_mode)
-    acc_count=$(_count_accounts)
-    case $mode in
-        docker) mode_display="Docker容器" ;;
-        python) mode_display="本地Python ${PYTHON_BIN}" ;;
-        *)      mode_display="未配置" ;;
-    esac
-    echo "======================================"
-    echo " EUserv 自动续期管理面板"
-    echo "======================================"
-    echo " 当前运行模式: ${mode_display}"
-    echo " 已配置账号数: ${acc_count} 个"
-    echo "======================================"
-    echo "1. 查看服务状态"
-    echo "2. 查看日志"
-    echo "3. 立即执行续期"
-    echo "4. 重启服务"
-    echo "5. 修改执行时间"
-    echo "6. 管理账号"
-    echo "7. 更新续期脚本"
-    echo "8. 切换运行模式"
-    echo "9. 卸载服务"
-    echo "0. 退出"
-    echo "======================================"
-    read -p "请选择操作 [0-9]: " choice
-    case $choice in
-        1) show_status ;; 2) show_logs ;; 3) run_now ;; 4) restart_service ;;
-        5) change_schedule ;; 6) manage_accounts ;; 7) update_script ;;
-        8) switch_mode ;; 9) uninstall ;; 0) exit 0 ;;
-        *) echo "无效选择"; sleep 2; show_menu ;;
-    esac
-}
-
-show_status() {
-    echo ""
-    echo "===== 服务状态 ====="
-    systemctl status euserv-renew.timer --no-pager
-    echo ""
-    echo "===== 下次执行时间 ====="
-    systemctl list-timers euserv-renew.timer --no-pager
-    echo ""
-    read -p "按回车键返回菜单..."
-    show_menu
-}
-
-show_logs() {
-    echo ""
-    echo "===== 最近的日志 (按Ctrl+C退出) ====="
-    journalctl -u euserv-renew.service -f --no-pager
-    show_menu
-}
-
-run_now() {
-    echo ""
-    local mode=$(get_run_mode)
-    local compose_cmd=$(get_compose_cmd)
-    if [ "$mode" == "docker" ]; then
-        echo "===== 立即执行续期任务 (Docker模式) ====="
-        cd ${INSTALL_DIR} && ${compose_cmd} run --rm euserv-renew
-    elif [ "$mode" == "python" ]; then
-        echo "===== 立即执行续期任务 (Python模式) ====="
-        systemctl start euserv-renew.service
-        sleep 2
-        journalctl -u euserv-renew.service -n 50 --no-pager
-    fi
-    read -p "按回车键返回菜单..."
-    show_menu
-}
-
-restart_service() {
-    echo ""
-    local mode=$(get_run_mode)
-    local compose_cmd=$(get_compose_cmd)
-    if [ "$mode" == "docker" ]; then
-        cd ${INSTALL_DIR}; ${compose_cmd} down; ${compose_cmd} build
-        systemctl restart euserv-renew.timer
-        print_success "Docker服务及定时器已重启"
-    elif [ "$mode" == "python" ]; then
-        systemctl restart euserv-renew.timer
-        print_success "Python定时服务已重启"
-    fi
-    sleep 2; show_menu
-}
-
-change_schedule() {
-    echo ""
-    read -p "请输入新的执行时间(0-23): " new_hour
-    if [[ $new_hour =~ ^[0-9]+$ ]] && [ $new_hour -ge 0 ] && [ $new_hour -le 23 ]; then
-        sed -i "s/OnCalendar=\*-\*-\* [0-9]\{1,2\}:00:00/OnCalendar=*-*-* ${new_hour}:00:00/" \
-            /etc/systemd/system/euserv-renew.timer
-        systemctl daemon-reload; systemctl restart euserv-renew.timer
-        print_success "执行时间已修改为每天 ${new_hour}:00"
-    else
-        print_warning "无效的时间，请输入0-23之间的数字"
-    fi
-    sleep 2; show_menu
-}
-
-# -------------------------------------------------------
-# 账号管理
+# 管理面板菜单与子功能
 # -------------------------------------------------------
 _list_accounts() {
-    local count=$(_count_accounts)
+    local count
+    count=$(_count_accounts)
     if [[ "$count" -eq 0 ]]; then
         echo "  （暂无账号）"
         return
     fi
-    for i in $(seq 1 "$count"); do
-        local email pin_email
+    local i
+    for ((i = 1; i <= count; i++)); do
+        local email pin_email imap_srv
         email=$(_get_field EUSERV_EMAIL "$i")
         pin_email=$(_get_field EMAIL_PIN "$i")
+        imap_srv=$(_get_field IMAP_SERVER "$i")
         [[ -z "$pin_email" ]] && pin_email="（同登录邮箱）"
-        printf "  账号 #%-2s  登录: %-30s  PIN收件: %s\n" \
-               "$i" "$email" "$pin_email"
+        if [[ -n "$imap_srv" ]]; then
+            printf "  账号 #%-2s  登录: %-28s  PIN收件: %-22s  IMAP: %s\n" "$i" "$email" "$pin_email" "$imap_srv"
+        else
+            printf "  账号 #%-2s  登录: %-28s  PIN收件: %s\n" "$i" "$email" "$pin_email"
+        fi
     done
+}
+
+_add_account() {
+    echo ""
+    local count new_idx
+    count=$(_count_accounts)
+    new_idx=$((count + 1))
+    print_info "--- 添加账号 #${new_idx} ---"
+
+    local new_email new_pass new_pin_email new_pin_pass new_imap
+    read -rp "  EUserv 登录邮箱: " new_email
+    read -rsp "  EUserv 登录密码: " new_pass; echo ""
+    read -rp "  接收PIN的邮箱 (直接回车则与登录邮箱相同): " new_pin_email
+    read -rsp "  接收PIN邮箱的IMAP/应用专用密码 (直接回车则与登录密码相同): " new_pin_pass; echo ""
+    read -rp "  自定义 IMAP 服务器 (直接回车则自动推断): " new_imap
+
+    if [[ -z "$new_email" || -z "$new_pass" ]]; then
+        print_warning "登录邮箱和登录密码不能为空，已取消添加"
+        return
+    fi
+
+    local sfx
+    sfx=$(_suffix "$new_idx")
+    {
+        echo ""
+        echo "# 账号 ${new_idx}"
+    } >> "${CONFIG_FILE}"
+    _set_raw_key "EUSERV_EMAIL${sfx}" "$new_email"
+    _set_raw_key "EUSERV_PASSWORD${sfx}" "$new_pass"
+    [[ -n "$new_pin_pass" ]] && _set_raw_key "EMAIL_PASS${sfx}" "$new_pin_pass"
+    [[ -n "$new_pin_email" && "$new_pin_email" != "$new_email" ]] && _set_raw_key "EMAIL_PIN${sfx}" "$new_pin_email"
+    [[ -n "$new_imap" ]] && _set_raw_key "IMAP_SERVER${sfx}" "$new_imap"
+
+    print_success "账号 #${new_idx} 已添加: ${new_email}"
+}
+
+_delete_account() {
+    echo ""
+    local count
+    count=$(_count_accounts)
+    [[ "$count" -eq 0 ]] && print_warning "没有可删除的账号" && return
+    _list_accounts
+    echo ""
+    local del_idx
+    read -rp "请输入要删除的账号序号 (1-${count}，q取消): " del_idx
+    [[ "$del_idx" == "q" || "$del_idx" == "Q" ]] && return
+    if ! [[ "$del_idx" =~ ^[0-9]+$ ]] || [[ "$del_idx" -lt 1 || "$del_idx" -gt "$count" ]]; then
+        print_warning "无效序号"
+        return
+    fi
+
+    local del_email confirm
+    del_email=$(_get_field EUSERV_EMAIL "$del_idx")
+    read -rp "确定删除账号 #${del_idx} (${del_email})? (y/N): " confirm
+    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && return
+
+    _delete_account_fields "$del_idx"
+
+    local j=$del_idx
+    while [[ $j -lt $count ]]; do
+        _rename_account $((j + 1)) "$j"
+        j=$((j + 1))
+    done
+
+    print_success "账号 #${del_idx} (${del_email}) 已删除，剩余 $((count - 1)) 个账号"
+}
+
+_edit_account() {
+    echo ""
+    local count
+    count=$(_count_accounts)
+    [[ "$count" -eq 0 ]] && print_warning "没有可修改的账号" && return
+    _list_accounts
+    echo ""
+    local edit_idx
+    read -rp "请输入要修改的账号序号 (1-${count}，q取消): " edit_idx
+    [[ "$edit_idx" == "q" || "$edit_idx" == "Q" ]] && return
+    if ! [[ "$edit_idx" =~ ^[0-9]+$ ]] || [[ "$edit_idx" -lt 1 || "$edit_idx" -gt "$count" ]]; then
+        print_warning "无效序号"
+        return
+    fi
+
+    local cur_email cur_pin cur_imap sfx
+    cur_email=$(_get_field EUSERV_EMAIL "$edit_idx")
+    cur_pin=$(_get_field EMAIL_PIN "$edit_idx")
+    cur_imap=$(_get_field IMAP_SERVER "$edit_idx")
+    sfx=$(_suffix "$edit_idx")
+
+    echo ""
+    echo "当前配置:"
+    echo "  登录邮箱: ${cur_email}"
+    echo "  PIN收件邮箱: ${cur_pin:-（同登录邮箱）}"
+    echo "  IMAP服务器: ${cur_imap:-（自动推断）}"
+    echo "（直接回车表示保持原值不变，输入 - 表示清空可选项）"
+    echo ""
+
+    local v
+    read -rp "  新的登录邮箱: " v
+    [[ -n "$v" ]] && _set_field EUSERV_EMAIL "$edit_idx" "$v"
+
+    read -rsp "  新的登录密码: " v; echo ""
+    [[ -n "$v" ]] && _set_field EUSERV_PASSWORD "$edit_idx" "$v"
+
+    read -rp "  新的PIN收件邮箱 (输入 - 恢复同登录邮箱): " v
+    if [[ "$v" == "-" ]]; then
+        _delete_raw_key "EMAIL_PIN${sfx}"
+    elif [[ -n "$v" ]]; then
+        _set_field EMAIL_PIN "$edit_idx" "$v"
+    fi
+
+    read -rsp "  新的收件邮箱密码 (输入 - 恢复同登录密码): " v; echo ""
+    if [[ "$v" == "-" ]]; then
+        _delete_raw_key "EMAIL_PASS${sfx}"
+    elif [[ -n "$v" ]]; then
+        _set_field EMAIL_PASS "$edit_idx" "$v"
+    fi
+
+    read -rp "  新的自定义 IMAP 服务器 (输入 - 恢复自动推断): " v
+    if [[ "$v" == "-" ]]; then
+        _delete_raw_key "IMAP_SERVER${sfx}"
+    elif [[ -n "$v" ]]; then
+        _set_field IMAP_SERVER "$edit_idx" "$v"
+    fi
+
+    print_success "账号 #${edit_idx} 已更新"
+}
+
+_change_notify() {
+    echo ""
+    print_info "--- 修改推送配置（直接回车保持不变，输入 - 清除该项）---"
+    local cur_tg_token cur_tg_chat cur_bark
+    cur_tg_token=$(_get_raw_key "TG_BOT_TOKEN")
+    cur_tg_chat=$(_get_raw_key "TG_CHAT_ID")
+    cur_bark=$(_get_raw_key "BARK_URL")
+
+    echo "  当前 TG_CHAT_ID: ${cur_tg_chat:-（未配置）}"
+    echo "  当前 TG_BOT_TOKEN: ${cur_tg_token:+（已配置）}${cur_tg_token:-（未配置）}"
+    echo "  当前 BARK_URL: ${cur_bark:-（未配置）}"
+    echo ""
+
+    local v
+    read -rp "Telegram Bot Token: " v
+    if [[ "$v" == "-" ]]; then _delete_raw_key "TG_BOT_TOKEN"
+    elif [[ -n "$v" ]]; then _set_raw_key "TG_BOT_TOKEN" "$v"; fi
+
+    read -rp "Telegram Chat ID: " v
+    if [[ "$v" == "-" ]]; then _delete_raw_key "TG_CHAT_ID"
+    elif [[ -n "$v" ]]; then _set_raw_key "TG_CHAT_ID" "$v"; fi
+
+    read -rp "Bark 推送 URL: " v
+    if [[ "$v" == "-" ]]; then _delete_raw_key "BARK_URL"
+    elif [[ -n "$v" ]]; then _set_raw_key "BARK_URL" "$v"; fi
+
+    print_success "推送配置已更新"
 }
 
 manage_accounts() {
@@ -668,7 +787,8 @@ manage_accounts() {
         echo "  a. 添加账号    d. 删除账号    e. 修改账号"
         echo "  n. 修改推送配置    q. 返回主菜单"
         echo ""
-        read -p "请选择操作 [a/d/e/n/q]: " sub
+        local sub
+        read -rp "请选择操作 [a/d/e/n/q]: " sub
         case "$sub" in
             a|A) _add_account ;;
             d|D) _delete_account ;;
@@ -678,364 +798,304 @@ manage_accounts() {
             *) echo "无效选择" ;;
         esac
     done
-    show_menu
 }
 
-_add_account() {
+show_status() {
     echo ""
-    local count=$(_count_accounts)
-    local new_idx=$((count + 1))
-    print_info "--- 添加账号 #${new_idx} ---"
-
-    read -p "  EUserv 登录邮箱: " new_email
-    read -sp "  EUserv 登录密码: " new_pass; echo ""
-    read -p "  接收PIN的邮箱 (直接回车则与登录邮箱相同): " new_pin_email
-    read -sp "  接收PIN邮箱的应用专用密码: " new_pin_pass; echo ""
-
-    if [[ -z "$new_email" || -z "$new_pass" || -z "$new_pin_pass" ]]; then
-        print_warning "必填项不能为空，取消添加"
-        return
-    fi
-
-    local sfx; [[ "$new_idx" -eq 1 ]] && sfx="" || sfx="$new_idx"
-    {
-        echo ""
-        echo "# 账号 ${new_idx}"
-        echo "EUSERV_EMAIL${sfx}=${new_email}"
-        echo "EUSERV_PASSWORD${sfx}=${new_pass}"
-        echo "EMAIL_PASS${sfx}=${new_pin_pass}"
-    } >> "${CONFIG_FILE}"
-    # EMAIL_PIN 仅在与登录邮箱不同时写入
-    if [[ -n "$new_pin_email" && "$new_pin_email" != "$new_email" ]]; then
-        echo "EMAIL_PIN${sfx}=${new_pin_email}" >> "${CONFIG_FILE}"
-    fi
-    print_success "账号 #${new_idx} 已添加: ${new_email}"
+    echo "===== 定时器状态 ====="
+    systemctl status "${SERVICE_NAME}.timer" --no-pager
+    echo ""
+    echo "===== 下次执行时间 ====="
+    systemctl list-timers "${SERVICE_NAME}.timer" --no-pager
+    echo ""
+    read -rp "按回车键返回菜单..." _
 }
 
-_delete_account() {
+show_logs() {
     echo ""
-    local count=$(_count_accounts)
-    [[ "$count" -eq 0 ]] && print_warning "没有可删除的账号" && return
-    _list_accounts
-    echo ""
-    read -p "请输入要删除的账号序号 (1-${count}，q取消): " del_idx
-    [[ "$del_idx" == "q" || "$del_idx" == "Q" ]] && return
-    if ! [[ "$del_idx" =~ ^[0-9]+$ ]] || [[ "$del_idx" -lt 1 || "$del_idx" -gt "$count" ]]; then
-        print_warning "无效序号"; return
-    fi
-
-    local del_email=$(_get_field EUSERV_EMAIL "$del_idx")
-    read -p "确定删除账号 #${del_idx} (${del_email})? (y/N): " confirm
-    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && return
-
-    _delete_account_fields "$del_idx"
-
-    # 后续账号向前移位
-    local j=$del_idx
-    while [[ $j -lt $count ]]; do
-        _rename_account $((j + 1)) $j
-        j=$((j + 1))
-    done
-
-    print_success "账号 #${del_idx} (${del_email}) 已删除，剩余 $((count - 1)) 个账号"
+    echo "===== 最近的日志 (按 Ctrl+C 返回菜单) ====="
+    trap 'echo ""' INT
+    journalctl -u "${SERVICE_NAME}.service" -n 100 -f --no-pager
+    trap - INT
 }
 
-_edit_account() {
+run_now() {
     echo ""
-    local count=$(_count_accounts)
-    [[ "$count" -eq 0 ]] && print_warning "没有可修改的账号" && return
-    _list_accounts
-    echo ""
-    read -p "请输入要修改的账号序号 (1-${count}，q取消): " edit_idx
-    [[ "$edit_idx" == "q" || "$edit_idx" == "Q" ]] && return
-    if ! [[ "$edit_idx" =~ ^[0-9]+$ ]] || [[ "$edit_idx" -lt 1 || "$edit_idx" -gt "$count" ]]; then
-        print_warning "无效序号"; return
-    fi
-
-    echo ""
-    echo "当前配置:"
-    echo "  登录邮箱: $(_get_field EUSERV_EMAIL $edit_idx)"
-    local cur_pin; cur_pin=$(_get_field EMAIL_PIN $edit_idx)
-    echo "  PIN收件邮箱: ${cur_pin:-（同登录邮箱）}"
-    echo "（直接回车表示保持不变）"
-    echo ""
-
-    read -p "  新的登录邮箱: " v; [[ -n "$v" ]] && _set_field EUSERV_EMAIL "$edit_idx" "$v"
-    read -sp "  新的登录密码: " v; echo ""; [[ -n "$v" ]] && _set_field EUSERV_PASSWORD "$edit_idx" "$v"
-    read -p "  新的PIN收件邮箱 (留空=同登录邮箱): " v
-    if [[ -n "$v" ]]; then
-        _set_field EMAIL_PIN "$edit_idx" "$v"
+    local mode compose_cmd
+    mode=$(get_run_mode)
+    compose_cmd=$(get_compose_cmd)
+    if [[ "$mode" == "docker" ]]; then
+        echo "===== 立即执行续期任务 (Docker 模式) ====="
+        (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" run --rm euserv-renew)
+    elif [[ "$mode" == "python" ]]; then
+        echo "===== 立即执行续期任务 (Python 模式) ====="
+        run_python_service_with_live_logs
     else
-        # 清除 EMAIL_PIN 字段（留空即回退到登录邮箱）
-        local sfx; [[ "$edit_idx" -eq 1 ]] && sfx="" || sfx="$edit_idx"
-        sed -i "/^EMAIL_PIN${sfx}=/d" "${CONFIG_FILE}"
+        print_warning "当前尚未完成运行模式配置"
     fi
-    read -sp "  新的收件邮箱密码: " v; echo ""; [[ -n "$v" ]] && _set_field EMAIL_PASS "$edit_idx" "$v"
-
-    print_success "账号 #${edit_idx} 已更新"
+    echo ""
+    read -rp "按回车键返回菜单..." _
 }
 
-_change_notify() {
+restart_service() {
     echo ""
-    print_info "--- 修改推送配置（留空则清除该项）---"
-    read -p "Telegram Bot Token: " tg_bot_token
-    read -p "Telegram Chat ID: " tg_chat_id
-    read -p "Bark推送URL: " bark_url
-    for key in TG_BOT_TOKEN TG_CHAT_ID BARK_URL; do
-        sed -i "/^${key}=/d" "${CONFIG_FILE}"
-    done
-    [ -n "$tg_bot_token" ] && echo "TG_BOT_TOKEN=${tg_bot_token}" >> "${CONFIG_FILE}"
-    [ -n "$tg_chat_id" ]   && echo "TG_CHAT_ID=${tg_chat_id}"    >> "${CONFIG_FILE}"
-    [ -n "$bark_url" ]     && echo "BARK_URL=${bark_url}"         >> "${CONFIG_FILE}"
-    print_success "推送配置已更新"
+    local mode compose_cmd
+    mode=$(get_run_mode)
+    compose_cmd=$(get_compose_cmd)
+    if [[ "$mode" == "docker" ]]; then
+        (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" down && ${compose_cmd} -f "${COMPOSE_FILE}" build)
+        systemctl restart "${SERVICE_NAME}.timer"
+        print_success "Docker 镜像已重建并重启定时服务"
+    elif [[ "$mode" == "python" ]]; then
+        systemctl restart "${SERVICE_NAME}.timer"
+        print_success "Python 定时服务已重启"
+    fi
+    sleep 2
+}
+
+change_schedule() {
+    echo ""
+    local new_hour
+    read -rp "请输入新的每天执行时间 (0-23，建议 8-22 避开德国跨日时差): " new_hour
+    if [[ "$new_hour" =~ ^[0-9]+$ ]] && [[ "$new_hour" -ge 0 && "$new_hour" -le 23 ]]; then
+        write_systemd_timer "$new_hour"
+        systemctl daemon-reload
+        systemctl restart "${SERVICE_NAME}.timer"
+        print_success "执行时间已修改为每天 ${new_hour}:00"
+    else
+        print_warning "无效的时间，请输入 0-23 之间的整数"
+    fi
+    sleep 2
 }
 
 update_script() {
     echo ""
-    echo "===== 更新续期脚本 ====="
-    [ -f "${INSTALL_DIR}/euser_renew.py" ] && \
-        echo "当前修改时间: $(stat -c %y ${INSTALL_DIR}/euser_renew.py 2>/dev/null)"
+    echo "===== 更新续期脚本与管理面板 ====="
+    [[ -f "${INSTALL_DIR}/euser_renew.py" ]] && \
+        echo "当前主脚本修改时间: $(stat -c %y "${INSTALL_DIR}/euser_renew.py" 2>/dev/null)"
     echo ""
-    read -p "确定从GitHub更新? (y/N): " confirm
-    [[ $confirm != "y" && $confirm != "Y" ]] && show_menu && return
+    local confirm
+    read -rp "确定从 GitHub 拉取最新版本? (y/N): " confirm
+    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && return
 
-    [ -f "${INSTALL_DIR}/euser_renew.py" ] && \
-        cp ${INSTALL_DIR}/euser_renew.py \
-           ${INSTALL_DIR}/euser_renew.py.bak.$(date +%Y%m%d_%H%M%S)
-
-    if curl -fsSL https://raw.githubusercontent.com/dufei511/euserv_py/main/euser_renew.py \
-           -o ${INSTALL_DIR}/euser_renew.py.new; then
-        mv ${INSTALL_DIR}/euser_renew.py.new ${INSTALL_DIR}/euser_renew.py
-        chmod +x ${INSTALL_DIR}/euser_renew.py
-        print_success "脚本更新成功"
-        curl -fsSL https://raw.githubusercontent.com/dufei511/euserv_py/main/requirements.txt \
-            -o ${INSTALL_DIR}/requirements.txt 2>/dev/null && print_success "requirements.txt 更新成功"
-        local mode=$(get_run_mode)
-        local compose_cmd=$(get_compose_cmd)
-        if [ "$mode" == "python" ]; then
-            local py_path=$(get_python_path)
-            ${py_path} -m pip install -q -r ${INSTALL_DIR}/requirements.txt \
-            || ${py_path} -m pip install -q -r ${INSTALL_DIR}/requirements.txt --break-system-packages
-        fi
-        read -p "是否立即重启服务? (Y/n): " r
-        if [[ $r != "n" && $r != "N" ]]; then
-            if [ "$mode" == "docker" ]; then
-                cd ${INSTALL_DIR}; ${compose_cmd} down; ${compose_cmd} build
-                systemctl restart euserv-renew.timer
-            else
-                systemctl restart euserv-renew.timer
-            fi
-            print_success "服务已重启"
-        fi
-    else
-        print_error "脚本下载失败"
+    if [[ -f "${INSTALL_DIR}/euser_renew.py" ]]; then
+        cp "${INSTALL_DIR}/euser_renew.py" "${INSTALL_DIR}/euser_renew.py.bak.$(date +%Y%m%d_%H%M%S)"
+        # 仅保留最近 3 份备份，防止磁盘堆积
+        ls -1t "${INSTALL_DIR}"/euser_renew.py.bak.* 2>/dev/null | tail -n +4 | xargs -r rm -f
     fi
-    echo ""; read -p "按回车键返回菜单..."; show_menu
+
+    if download_scripts; then
+        # 同步更新管理脚本自身
+        if curl -fsSL "${GITHUB_REPO}/install.sh" -o "${MANAGE_SCRIPT}.new" 2>/dev/null; then
+            chmod 700 "${MANAGE_SCRIPT}.new"
+            mv "${MANAGE_SCRIPT}.new" "${MANAGE_SCRIPT}"
+            ln -sf "${MANAGE_SCRIPT}" "${COMMAND_LINK}"
+            print_success "管理面板脚本 (dj) 已同步更新"
+        else
+            rm -f "${MANAGE_SCRIPT}.new"
+        fi
+
+        local mode compose_cmd
+        mode=$(get_run_mode)
+        compose_cmd=$(get_compose_cmd)
+        if [[ "$mode" == "python" ]]; then
+            local py_path
+            py_path=$(get_python_path)
+            "${py_path}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
+            || "${py_path}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" --break-system-packages
+        fi
+
+        local r
+        read -rp "是否立即应用更新并重启定时服务? (Y/n): " r
+        if [[ "$r" != "n" && "$r" != "N" ]]; then
+            if [[ "$mode" == "docker" ]]; then
+                create_dockerfile
+                local cur_hour
+                cur_hour=$(grep "OnCalendar=" "/etc/systemd/system/${SERVICE_NAME}.timer" 2>/dev/null \
+                    | sed 's/.*\*-\*-\* \([0-9]*\):00:00/\1/')
+                create_docker_compose "${cur_hour:-10}"
+                (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" down && ${compose_cmd} -f "${COMPOSE_FILE}" build)
+            fi
+            systemctl restart "${SERVICE_NAME}.timer"
+            print_success "服务已更新并重启"
+        fi
+    fi
+    echo ""
+    read -rp "按回车键返回菜单..." _
 }
 
 switch_mode() {
     echo ""
     echo "===== 切换运行模式 ====="
-    local current_mode=$(get_run_mode)
-    echo "当前模式: $current_mode"
-    echo ""
-    echo "1. Docker容器模式  2. 本地Python模式  3. 返回菜单"
-    read -p "请选择 [1-3]: " mode_choice
+    local current_mode run_hour
+    current_mode=$(get_run_mode)
+    run_hour=$(grep "OnCalendar=" "/etc/systemd/system/${SERVICE_NAME}.timer" 2>/dev/null \
+        | sed 's/.*\*-\*-\* \([0-9]*\):00:00/\1/')
+    run_hour=${run_hour:-10}
 
-    case $mode_choice in
+    echo "当前模式: ${current_mode}"
+    echo ""
+    echo "1. Docker 容器模式  2. 本地 Python 模式  3. 返回菜单"
+    local mode_choice
+    read -rp "请选择 [1-3]: " mode_choice
+
+    case "$mode_choice" in
         1)
-            [ "$current_mode" == "docker" ] && echo "当前已是Docker模式" && sleep 2 && show_menu && return
-            if ! command -v docker &>/dev/null; then
-                curl -fsSL https://get.docker.com | bash; systemctl enable docker; systemctl start docker
+            if [[ "$current_mode" == "docker" ]]; then
+                echo "当前已是 Docker 模式"
+                sleep 2
+                return
             fi
-            if ! docker compose version &>/dev/null && ! command -v docker-compose &>/dev/null; then
-                curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" \
-                    -o /usr/local/bin/docker-compose; chmod +x /usr/local/bin/docker-compose
-            fi
-            local compose_cmd=$(get_compose_cmd)
-            systemctl stop euserv-renew.timer 2>/dev/null; systemctl stop euserv-renew.service 2>/dev/null
-            local run_hour
-            run_hour=$(grep "OnCalendar=" /etc/systemd/system/euserv-renew.timer 2>/dev/null \
-                | sed 's/.*\*-\*-\* \([0-9]*\):00:00/\1/' || echo "3")
-            mkdir -p ${INSTALL_DIR}/{logs,config,cookies}
-            cd ${INSTALL_DIR}
-            cat > Dockerfile <<'DOCKERFILE'
-FROM python:3.12-slim
-RUN mkdir -p /app && chmod 777 /app
-WORKDIR /app
-COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt
-ENV TZ=Asia/Shanghai
-RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
-COPY euser_renew.py /app/
-COPY config.env /app/
-CMD ["python", "/app/euser_renew.py"]
-DOCKERFILE
-            cat > docker-compose.yml <<COMPOSE
-services:
-  euserv-renew:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: euserv-renew
-    restart: "no"
-    env_file:
-      - config.env
-    volumes:
-      - ./logs:/app/logs
-      - ./cookies:/app/cookies
-      - ./config.env:/app/config.env:ro
-      - ./euser_renew.py:/app/euser_renew.py:ro
-    environment:
-      - TZ=Asia/Shanghai
-      - RUN_HOUR=${run_hour}
-    security_opt:
-      - no-new-privileges:true
-    labels:
-      - "euserv.schedule=${run_hour}"
-COMPOSE
-            ${compose_cmd} -f ${INSTALL_DIR}/docker-compose.yml build
-            cat > /etc/systemd/system/euserv-renew.service <<SERVICE
-[Unit]
-Description=EUserv Auto Renew Service (Docker)
-After=docker.service
-Requires=docker.service
-[Service]
-Type=oneshot
-WorkingDirectory=${INSTALL_DIR}
-ExecStart=${compose_cmd} -f ${INSTALL_DIR}/docker-compose.yml run --rm euserv-renew
-StandardOutput=journal
-StandardError=journal
-[Install]
-WantedBy=multi-user.target
-SERVICE
-            systemctl daemon-reload; systemctl enable euserv-renew.timer; systemctl start euserv-renew.timer
-            echo "docker" > ${MODE_FILE}; print_success "已切换到Docker模式"
+            systemctl stop "${SERVICE_NAME}.timer" 2>/dev/null
+            systemctl stop "${SERVICE_NAME}.service" 2>/dev/null
+            install_docker
+            create_dockerfile
+            create_docker_compose "$run_hour"
+            setup_docker_cron "$run_hour"
+            set_run_mode "docker"
+            print_success "已切换到 Docker 模式"
             ;;
         2)
-            [ "$current_mode" == "python" ] && echo "当前已是Python模式" && sleep 2 && show_menu && return
-            local compose_cmd=$(get_compose_cmd)
-            cd ${INSTALL_DIR}; ${compose_cmd} down -v 2>/dev/null
-            if ! command -v ${PYTHON_BIN} &>/dev/null; then
-                apt-get update -qq
-                . /etc/os-release 2>/dev/null
-                if apt-cache show ${PYTHON_BIN} &>/dev/null 2>&1; then
-                    apt-get install -y ${PYTHON_BIN} python3-pip -qq
-                elif [[ "${ID:-}" == "ubuntu" ]]; then
-                    apt-get install -y software-properties-common -qq
-                    add-apt-repository -y ppa:deadsnakes/ppa; apt-get update -qq
-                    apt-get install -y ${PYTHON_BIN} -qq
-                else
-                    CODENAME=$(lsb_release -cs 2>/dev/null || echo "bookworm")
-                    echo "deb http://deb.debian.org/debian ${CODENAME}-backports main" \
-                        > /etc/apt/sources.list.d/backports.list
-                    apt-get update -qq
-                    apt-get install -y -t ${CODENAME}-backports ${PYTHON_BIN} || apt-get install -y ${PYTHON_BIN} -qq
-                fi
+            if [[ "$current_mode" == "python" ]]; then
+                echo "当前已是 Python 模式"
+                sleep 2
+                return
             fi
-            local py_path=$(command -v ${PYTHON_BIN})
-            ${py_path} -m pip install -q -r ${INSTALL_DIR}/requirements.txt \
-            || ${py_path} -m pip install -q -r ${INSTALL_DIR}/requirements.txt --break-system-packages
-            local run_hour
-            run_hour=$(grep "OnCalendar=" /etc/systemd/system/euserv-renew.timer 2>/dev/null \
-                | sed 's/.*\*-\*-\* \([0-9]*\):00:00/\1/' || echo "3")
-            cat > /etc/systemd/system/euserv-renew.service <<SERVICE
-[Unit]
-Description=EUserv Auto Renew Service (Python 3.12)
-After=network.target
-[Service]
-Type=oneshot
-WorkingDirectory=${INSTALL_DIR}
-EnvironmentFile=${CONFIG_FILE}
-ExecStart=${py_path} ${INSTALL_DIR}/euser_renew.py
-StandardOutput=journal
-StandardError=journal
-User=root
-[Install]
-WantedBy=multi-user.target
-SERVICE
-            systemctl daemon-reload; systemctl enable euserv-renew.timer; systemctl start euserv-renew.timer
-            echo "python" > ${MODE_FILE}; print_success "已切换到Python模式"
-            read -p "是否立即测试运行? (Y/n): " t
-            if [[ $t != "n" && $t != "N" ]]; then
-                systemctl start euserv-renew.service; sleep 2
-                journalctl -u euserv-renew.service -n 20 --no-pager
+            local compose_cmd
+            compose_cmd=$(get_compose_cmd)
+            [[ -f "${COMPOSE_FILE}" ]] && (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" down 2>/dev/null)
+            install_python
+            setup_python_cron "$run_hour"
+            set_run_mode "python"
+            print_success "已切换到本地 Python 模式"
+            local t
+            read -rp "是否立即测试运行? (Y/n): " t
+            if [[ "$t" != "n" && "$t" != "N" ]]; then
+                run_python_service_with_live_logs
             fi
             ;;
-        3) show_menu; return ;;
-        *) echo "无效选择"; sleep 2; switch_mode; return ;;
+        3) return ;;
+        *) echo "无效选择"; sleep 2; return ;;
     esac
-    echo ""; read -p "按回车键返回菜单..."; show_menu
+    echo ""
+    read -rp "按回车键返回菜单..." _
 }
 
 uninstall() {
     echo ""
-    read -p "确定要卸载? (y/N): " confirm
-    if [[ $confirm == "y" || $confirm == "Y" ]]; then
-        local compose_cmd=$(get_compose_cmd)
-        systemctl stop euserv-renew.timer 2>/dev/null
-        systemctl disable euserv-renew.timer 2>/dev/null
-        systemctl stop euserv-renew.service 2>/dev/null
-        [ -f "${INSTALL_DIR}/docker-compose.yml" ] && cd ${INSTALL_DIR} && ${compose_cmd} down -v 2>/dev/null
-        rm -f /etc/systemd/system/euserv-renew.{service,timer}
+    local confirm
+    read -rp "确定要卸载 EUserv 自动续期服务及所有本地配置吗? (y/N): " confirm
+    if [[ "$confirm" == "y" || "$confirm" == "Y" ]]; then
+        local compose_cmd
+        compose_cmd=$(get_compose_cmd)
+        systemctl stop "${SERVICE_NAME}.timer" 2>/dev/null
+        systemctl disable "${SERVICE_NAME}.timer" 2>/dev/null
+        systemctl stop "${SERVICE_NAME}.service" 2>/dev/null
+        [[ -f "${COMPOSE_FILE}" ]] && (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" down --rmi local -v 2>/dev/null)
+        rm -f "/etc/systemd/system/${SERVICE_NAME}."{service,timer}
         systemctl daemon-reload
-        rm -rf ${INSTALL_DIR}
-        rm -f /usr/local/bin/dj
-        echo "卸载完成!"; exit 0
-    else
-        show_menu
+        rm -f "${COMMAND_LINK}"
+        rm -rf "${INSTALL_DIR}"
+        print_success "卸载完成!"
+        exit 0
     fi
 }
 
-show_menu
-SCRIPT_EOF
-
-    chmod +x ${COMMAND_LINK}
-    print_success "快捷命令创建完成 (使用 'dj' 命令打开管理面板)"
+show_menu() {
+    check_root
+    while true; do
+        clear
+        local mode mode_display acc_count py_display
+        mode=$(get_run_mode)
+        acc_count=$(_count_accounts)
+        py_display=$(basename "$(get_python_path)")
+        case "$mode" in
+            docker) mode_display="Docker 容器" ;;
+            python) mode_display="本地 Python (${py_display})" ;;
+            *)      mode_display="未配置" ;;
+        esac
+        echo "======================================"
+        echo " EUserv 自动续期管理面板 V2.3"
+        echo "======================================"
+        echo " 当前运行模式: ${mode_display}"
+        echo " 已配置账号数: ${acc_count} 个"
+        echo "======================================"
+        echo "1. 查看服务状态"
+        echo "2. 查看实时日志"
+        echo "3. 立即执行续期"
+        echo "4. 重启服务"
+        echo "5. 修改执行时间"
+        echo "6. 管理账号与推送"
+        echo "7. 更新续期脚本"
+        echo "8. 切换运行模式"
+        echo "9. 卸载服务"
+        echo "0. 退出"
+        echo "======================================"
+        local choice
+        read -rp "请选择操作 [0-9]: " choice
+        case "$choice" in
+            1) show_status ;;
+            2) show_logs ;;
+            3) run_now ;;
+            4) restart_service ;;
+            5) change_schedule ;;
+            6) manage_accounts ;;
+            7) update_script ;;
+            8) switch_mode ;;
+            9) uninstall ;;
+            0) exit 0 ;;
+            *) echo "无效选择"; sleep 1 ;;
+        esac
+    done
 }
 
 choose_run_mode() {
     echo "" >&2
     print_info "请选择运行模式:" >&2
-    echo "1. Docker容器模式 (推荐 2GB+ 内存VPS)" >&2
-    echo "2. 本地Python模式 (推荐 512MB-1GB 内存VPS)" >&2
+    echo "1. Docker 容器模式 (推荐 2GB+ 内存 VPS)" >&2
+    echo "2. 本地 Python 模式 (推荐 512MB-1GB 内存 VPS)" >&2
     echo "" >&2
-    read -p "请选择运行模式 [1/2]: " mode_choice
-    case $mode_choice in
+    local mode_choice
+    read -rp "请选择运行模式 [1/2]: " mode_choice
+    case "$mode_choice" in
         1) echo "docker" ;;
         2) echo "python" ;;
-        *) print_warning "无效选择，默认Python模式" >&2; echo "python" ;;
+        *) print_warning "无效选择，默认使用本地 Python 模式" >&2; echo "python" ;;
     esac
 }
 
 install() {
-    print_info "开始安装EUserv自动续期服务 V2.2..."
+    check_root
+    print_info "开始安装 EUserv 自动续期服务 V2.3..."
     echo ""
 
-    if [ -d "${INSTALL_DIR}" ] || [ -f "${COMMAND_LINK}" ] || \
-       systemctl list-unit-files 2>/dev/null | grep -q "euserv-renew"; then
-        print_warning "检测到已安装的组件，如需重新安装请先运行 dj 选择卸载"
-        read -p "是否强制重新安装? (y/N): " force
+    if [[ -d "${INSTALL_DIR}" ]] || [[ -L "${COMMAND_LINK}" ]] || [[ -f "${COMMAND_LINK}" ]] || \
+       systemctl list-unit-files 2>/dev/null | grep -q "${SERVICE_NAME}"; then
+        print_warning "检测到已安装的组件，日常修改配置可直接运行 'dj' 命令"
+        local force
+        read -rp "是否覆盖重新安装? (y/N): " force
         [[ "$force" != "y" && "$force" != "Y" ]] && exit 0
     fi
 
-    check_root
     create_directories
-    download_scripts
+    download_scripts || exit 1
 
+    local run_mode
     run_mode=$(choose_run_mode)
     set_run_mode "$run_mode"
 
     configure_env
 
     echo ""
-    read -p "请输入每天执行续期的时间(0-23，默认3): " run_hour
-    run_hour=${run_hour:-3}
-    if ! [[ $run_hour =~ ^[0-9]+$ ]] || [ $run_hour -lt 0 ] || [ $run_hour -gt 23 ]; then
-        print_warning "无效时间，使用默认值 3"; run_hour=3
+    local run_hour
+    read -rp "请输入每天执行续期的小时 (0-23，默认 10，即北京时间 10:00): " run_hour
+    run_hour=${run_hour:-10}
+    if ! [[ "$run_hour" =~ ^[0-9]+$ ]] || [[ "$run_hour" -lt 0 || "$run_hour" -gt 23 ]]; then
+        print_warning "无效时间，使用默认值 10"
+        run_hour=10
     fi
 
-    if [ "$run_mode" == "docker" ]; then
+    if [[ "$run_mode" == "docker" ]]; then
         install_docker
         create_dockerfile
         create_docker_compose "$run_hour"
@@ -1045,28 +1105,50 @@ install() {
         setup_python_cron "$run_hour"
     fi
 
-    create_command
+    install_command_link
 
     echo ""
     print_success "======================================"
-    print_success " EUserv 自动续期服务安装完成 V2.2"
+    print_success " EUserv 自动续期服务安装完成 V2.3"
     print_success "======================================"
     echo " 运行模式: $(get_run_mode)"
     echo " 执行时间: 每天 ${run_hour}:00"
     echo " 快捷命令: dj"
     echo ""
-    read -p "是否立即测试运行? (y/N): " test_now
-    if [[ $test_now == "y" || $test_now == "Y" ]]; then
-        if [ "$run_mode" == "docker" ]; then
+    local test_now
+    read -rp "是否立即测试运行一次? (y/N): " test_now
+    if [[ "$test_now" == "y" || "$test_now" == "Y" ]]; then
+        if [[ "$run_mode" == "docker" ]]; then
             local compose_cmd
             compose_cmd=$(get_compose_cmd)
-            cd ${INSTALL_DIR} && ${compose_cmd} run --rm euserv-renew
+            (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" run --rm euserv-renew)
         else
-            systemctl start euserv-renew.service
-            sleep 3
-            journalctl -u euserv-renew.service -n 30 --no-pager
+            run_python_service_with_live_logs
         fi
     fi
 }
 
-install
+show_help() {
+    cat <<'EOF'
+用法:
+  ./install.sh [install]   安装 EUserv 自动续期服务
+  ./install.sh menu        打开交互式管理面板（等同于 dj 命令）
+  ./install.sh --help      显示此帮助信息
+EOF
+}
+
+# 入口路由：通过软链 dj 调用或传入 menu 参数时打开管理面板
+if [[ "$(basename "$0")" == "dj" ]]; then
+    show_menu
+else
+    case "${1:-install}" in
+        install) install ;;
+        menu|manage) show_menu ;;
+        -h|--help|help) show_help ;;
+        *)
+            print_error "未知参数: $1"
+            show_help
+            exit 1
+            ;;
+    esac
+fi

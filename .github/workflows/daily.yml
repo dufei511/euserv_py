@@ -2,15 +2,20 @@ name: EUserv Daily Renew
 
 on:
   schedule:
-    - cron: '37 12 * * *' # 北京时间 20:37（原为 20:00，仅把分钟避开整点拥堵，频率不变）
+    - cron: '37 12 * * *' # 北京时间 20:37（避开整点拥堵）
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: euserv-renew-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   renew:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,10 +27,11 @@ jobs:
           cache: 'pip'
 
       - name: Restore trusted device cookies
-        uses: actions/cache@v4
+        id: restore-cookies
+        uses: actions/cache/restore@v4
         with:
           path: cookies
-          key: euserv-cookies-${{ github.run_id }}
+          key: euserv-cookies-
           restore-keys: |
             euserv-cookies-
 
@@ -36,43 +42,89 @@ jobs:
 
       - name: Run EUserv renew script
         env:
+          # 全局可选参数
+          MAX_WORKERS: ${{ secrets.MAX_WORKERS }}
+          MAX_LOGIN_RETRIES: ${{ secrets.MAX_LOGIN_RETRIES }}
+          UPDATE_INFO_DAYS: ${{ secrets.UPDATE_INFO_DAYS }}
           # 账号 1（必填）
           EUSERV_EMAIL: ${{ secrets.EUSERV_EMAIL }}
           EUSERV_PASSWORD: ${{ secrets.EUSERV_PASSWORD }}
           EMAIL_PIN: ${{ secrets.EMAIL_PIN }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
-          # 账号 2~5（可选，不配置则自动跳过）
+          IMAP_SERVER: ${{ secrets.IMAP_SERVER }}
+          # 账号 2~10（可选，不配置则自动跳过）
           EUSERV_EMAIL2: ${{ secrets.EUSERV_EMAIL2 }}
           EUSERV_PASSWORD2: ${{ secrets.EUSERV_PASSWORD2 }}
           EMAIL_PIN2: ${{ secrets.EMAIL_PIN2 }}
           EMAIL_PASS2: ${{ secrets.EMAIL_PASS2 }}
+          IMAP_SERVER2: ${{ secrets.IMAP_SERVER2 }}
           EUSERV_EMAIL3: ${{ secrets.EUSERV_EMAIL3 }}
           EUSERV_PASSWORD3: ${{ secrets.EUSERV_PASSWORD3 }}
           EMAIL_PIN3: ${{ secrets.EMAIL_PIN3 }}
           EMAIL_PASS3: ${{ secrets.EMAIL_PASS3 }}
+          IMAP_SERVER3: ${{ secrets.IMAP_SERVER3 }}
           EUSERV_EMAIL4: ${{ secrets.EUSERV_EMAIL4 }}
           EUSERV_PASSWORD4: ${{ secrets.EUSERV_PASSWORD4 }}
           EMAIL_PIN4: ${{ secrets.EMAIL_PIN4 }}
           EMAIL_PASS4: ${{ secrets.EMAIL_PASS4 }}
+          IMAP_SERVER4: ${{ secrets.IMAP_SERVER4 }}
           EUSERV_EMAIL5: ${{ secrets.EUSERV_EMAIL5 }}
           EUSERV_PASSWORD5: ${{ secrets.EUSERV_PASSWORD5 }}
           EMAIL_PIN5: ${{ secrets.EMAIL_PIN5 }}
           EMAIL_PASS5: ${{ secrets.EMAIL_PASS5 }}
+          IMAP_SERVER5: ${{ secrets.IMAP_SERVER5 }}
+          EUSERV_EMAIL6: ${{ secrets.EUSERV_EMAIL6 }}
+          EUSERV_PASSWORD6: ${{ secrets.EUSERV_PASSWORD6 }}
+          EMAIL_PIN6: ${{ secrets.EMAIL_PIN6 }}
+          EMAIL_PASS6: ${{ secrets.EMAIL_PASS6 }}
+          IMAP_SERVER6: ${{ secrets.IMAP_SERVER6 }}
+          EUSERV_EMAIL7: ${{ secrets.EUSERV_EMAIL7 }}
+          EUSERV_PASSWORD7: ${{ secrets.EUSERV_PASSWORD7 }}
+          EMAIL_PIN7: ${{ secrets.EMAIL_PIN7 }}
+          EMAIL_PASS7: ${{ secrets.EMAIL_PASS7 }}
+          IMAP_SERVER7: ${{ secrets.IMAP_SERVER7 }}
+          EUSERV_EMAIL8: ${{ secrets.EUSERV_EMAIL8 }}
+          EUSERV_PASSWORD8: ${{ secrets.EUSERV_PASSWORD8 }}
+          EMAIL_PIN8: ${{ secrets.EMAIL_PIN8 }}
+          EMAIL_PASS8: ${{ secrets.EMAIL_PASS8 }}
+          IMAP_SERVER8: ${{ secrets.IMAP_SERVER8 }}
+          EUSERV_EMAIL9: ${{ secrets.EUSERV_EMAIL9 }}
+          EUSERV_PASSWORD9: ${{ secrets.EUSERV_PASSWORD9 }}
+          EMAIL_PIN9: ${{ secrets.EMAIL_PIN9 }}
+          EMAIL_PASS9: ${{ secrets.EMAIL_PASS9 }}
+          IMAP_SERVER9: ${{ secrets.IMAP_SERVER9 }}
+          EUSERV_EMAIL10: ${{ secrets.EUSERV_EMAIL10 }}
+          EUSERV_PASSWORD10: ${{ secrets.EUSERV_PASSWORD10 }}
+          EMAIL_PIN10: ${{ secrets.EMAIL_PIN10 }}
+          EMAIL_PASS10: ${{ secrets.EMAIL_PASS10 }}
+          IMAP_SERVER10: ${{ secrets.IMAP_SERVER10 }}
           # 通知（可选）
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           BARK_URL: ${{ secrets.BARK_URL }}
         run: python euser_renew.py
 
+      # 即使部分账号运行失败，只要本地生成或更新了信任设备 Cookie 就持久化保存
+      - name: Save trusted device cookies
+        if: >-
+          always() &&
+          hashFiles('cookies/**') != '' &&
+          steps.restore-cookies.outputs.cache-matched-key != format('euserv-cookies-{0}', hashFiles('cookies/**'))
+        uses: actions/cache/save@v4
+        with:
+          path: cookies
+          key: euserv-cookies-${{ hashFiles('cookies/**') }}
+
       # --- Action 保活（仅每月 1 号和 15 号执行空提交，避免每天产生垃圾提交，远小于 GitHub 60 天停用阈值） ---
       - name: Keep Alive Action
         if: always()
         run: |
-          DAY=$(date +%-d)
+          DAY=$(TZ='Asia/Shanghai' date +%-d)
           if [ "$DAY" = "1" ] || [ "$DAY" = "15" ]; then
             git config --global user.name "github-actions[bot]"
             git config --global user.email "github-actions[bot]@users.noreply.github.com"
-            git commit --allow-empty -m "chore: keep action alive ($(date +'%Y-%m-%d'))"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git commit --allow-empty -m "chore: 定时保活提交 ($(TZ='Asia/Shanghai' date +'%Y-%m-%d'))"
             git push
           else
             echo "Today is day ${DAY}, skipping keep-alive commit (runs on 1st and 15th)."
