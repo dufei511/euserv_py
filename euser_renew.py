@@ -6,24 +6,31 @@ EUserv 自动续期脚本 - 多账号多线程版本
 """
 
 import os
+import atexit
 import hashlib
 import html
+import ipaddress
 import sys
 import io
 import re
 import json
+import socket
+import ssl
+import tempfile
 import time
 import threading
 import logging
 from typing import Dict, List, Tuple, Optional, Set
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
 
 try:
     from zoneinfo import ZoneInfo
 except ImportError:
     ZoneInfo = None  # type: ignore
 
+import certifi
 from PIL import Image
 import ddddocr
 import requests
@@ -62,6 +69,32 @@ _ocr_lock = threading.Lock()
 _mailbox_locks: Dict[Tuple[str, str], threading.RLock] = {}
 _consumed_pin_uids: Dict[Tuple[str, str], Set[str]] = {}
 _mailbox_guard = threading.Lock()
+
+# AIA（Authority Information Access）中间证书补全后的临时 CA bundle 缓存（按 (host, port) 缓存）
+# 用于解决服务端漏发中间证书导致 OpenSSL / requests 无法构建完整信任链的问题，同时保持严格 TLS 校验
+_aia_ca_bundles: Dict[Tuple[str, int], str] = {}
+_aia_lock = threading.Lock()
+# 单张 AIA 中间证书下载大小上限（64 KiB），防止异常响应耗尽内存
+AIA_MAX_CERT_BYTES: int = 65536
+# AIA 中间证书链最大追溯深度，防止循环引用或恶意长链
+AIA_MAX_CHAIN_DEPTH: int = 5
+
+
+def _cleanup_aia_ca_bundles() -> None:
+    """进程退出时清理通过 AIA 动态生成的临时 CA bundle 文件，并清空内存缓存。"""
+    with _aia_lock:
+        paths = list(_aia_ca_bundles.values())
+        _aia_ca_bundles.clear()
+    for path in paths:
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            # 退出阶段忽略文件已被删除或权限异常等非致命错误
+            pass
+
+
+atexit.register(_cleanup_aia_ca_bundles)
 
 
 # ============== 工具函数 ==============
@@ -185,6 +218,301 @@ def resolve_imap_server(email: str) -> str:
         return server
     logger.warning(f"⚠️ 未知邮箱域名 '{domain}'，使用推断地址 imap.{domain}，如不可用可通过 IMAP_SERVER 配置覆盖")
     return f'imap.{domain}'
+
+
+def _is_safe_aia_url(url: str) -> bool:
+    """校验 AIA（caIssuers）证书下载地址是否安全，防止 SSRF 或非预期协议请求。
+
+    仅允许指向公网主机的 HTTP/HTTPS 地址，拒绝 file/ftp 等其他协议、
+    localhost/*.local 域名以及私有、回环、链路本地、保留、组播或未指定 IP。
+
+    Args:
+        url: 待校验的 AIA caIssuers URL 字符串。
+
+    Returns:
+        URL 通过安全校验返回 True，否则返回 False。
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False
+
+    # 拒绝常见本地主机名，避免访问本机或局域网服务
+    if hostname == "localhost" or hostname.endswith(".local") or hostname.endswith(".localhost"):
+        return False
+
+    # 若主机名为 IP 字面量，则仅允许全局公网路由地址
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return False
+    except ValueError:
+        # 非 IP 字面量（普通域名），放行
+        pass
+
+    return True
+
+
+def _decode_pem_cert(pem_text: str) -> Optional[Dict]:
+    """解析单张 PEM 格式 X.509 证书并返回其元数据字典（含 subject、issuer、caIssuers 等）。
+
+    Args:
+        pem_text: PEM 格式证书文本。
+
+    Returns:
+        解析成功返回 ssl._ssl._test_decode_cert 的字典结果；
+        若当前 Python 运行环境不支持或解析失败则返回 None。
+    """
+    if not hasattr(ssl._ssl, "_test_decode_cert"):
+        logger.debug("当前 Python ssl._ssl 不支持 _test_decode_cert，无法解析 AIA 证书元数据")
+        return None
+
+    tmp_path: Optional[str] = None
+    try:
+        # 注意：Windows 下文件被其他 C 接口打开前必须先 close，因此使用 delete=False 并在 finally 手动清理
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".pem", delete=False, encoding="utf-8"
+        ) as tmp_file:
+            tmp_file.write(pem_text)
+            tmp_path = tmp_file.name
+        return ssl._ssl._test_decode_cert(tmp_path)
+    except Exception as e:
+        logger.debug(f"解析 PEM 证书失败: {e}")
+        return None
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _fetch_aia_intermediates(
+    host: str, port: int = 443, max_depth: int = AIA_MAX_CHAIN_DEPTH
+) -> List[str]:
+    """通过目标站点叶子证书的 AIA（caIssuers）扩展自动下载缺失的中间证书（PEM 列表）。
+
+    安全原则：
+    1. 仅使用 CERT_NONE 连接读取叶子证书的公开元数据（用于提取 caIssuers URL），
+       绝不会将叶子证书本身加入返回列表，也不会跳过后续的严格证书链校验。
+    2. 对每个待下载的 caIssuers URL 执行安全校验与大小限制（<= 64 KiB）。
+    3. 严禁将自签名证书（subject == issuer）作为中间证书加入信任链，
+       根信任锚点始终严格来自本地基础 CA bundle（如 certifi）。
+
+    Args:
+        host: 目标服务器域名或主机名。
+        port: 目标服务器 TLS 端口，默认 443。
+        max_depth: 允许补全的中间证书最大数量，默认 AIA_MAX_CHAIN_DEPTH。
+
+    Returns:
+        下载并校验通过的中间证书 PEM 字符串列表；失败或无可用中间证书时返回空列表。
+    """
+    try:
+        # 仅用于获取服务端发送的叶子证书以读取 AIA caIssuers 地址
+        probe_ctx = ssl.create_default_context()
+        probe_ctx.check_hostname = False
+        probe_ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, port), timeout=REQUEST_TIMEOUT[0]) as sock:
+            with probe_ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                leaf_der = ssock.getpeercert(binary_form=True)
+    except Exception as e:
+        logger.warning(f"⚠️ 无法连接 {host}:{port} 获取叶子证书以执行 AIA 补全: {e}")
+        return []
+
+    if not leaf_der:
+        logger.warning(f"⚠️ {host}:{port} 未返回叶子证书")
+        return []
+
+    leaf_pem = ssl.DER_cert_to_PEM_cert(leaf_der)
+    leaf_info = _decode_pem_cert(leaf_pem)
+    if not leaf_info:
+        logger.warning(f"⚠️ 无法解析 {host}:{port} 的叶子证书元数据")
+        return []
+
+    queue: List[str] = list(leaf_info.get("caIssuers") or ())
+    if not queue:
+        logger.debug(f"{host}:{port} 叶子证书未包含 caIssuers AIA 扩展")
+        return []
+
+    visited_urls: Set[str] = set()
+    intermediates: List[str] = []
+
+    while queue and len(intermediates) < max_depth:
+        ca_url = queue.pop(0).strip()
+        if not ca_url or ca_url in visited_urls:
+            continue
+        visited_urls.add(ca_url)
+
+        if not _is_safe_aia_url(ca_url):
+            logger.warning(f"⚠️ 跳过不安全的 AIA 证书地址: {ca_url}")
+            continue
+
+        try:
+            with requests.get(ca_url, timeout=REQUEST_TIMEOUT, stream=True) as resp:
+                if resp.status_code != 200:
+                    logger.warning(f"⚠️ 下载 AIA 中间证书失败: {ca_url} (HTTP {resp.status_code})")
+                    continue
+                # 最多读取 AIA_MAX_CERT_BYTES + 1 字节，用于检测并拒绝超大响应
+                chunks: List[bytes] = []
+                total_bytes = 0
+                oversized = False
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > AIA_MAX_CERT_BYTES:
+                        oversized = True
+                        break
+                    chunks.append(chunk)
+                if oversized:
+                    logger.warning(f"⚠️ AIA 证书响应超过大小上限 ({AIA_MAX_CERT_BYTES} bytes)，已跳过: {ca_url}")
+                    continue
+                raw_bytes = b"".join(chunks)
+        except Exception as e:
+            logger.warning(f"⚠️ 下载 AIA 中间证书异常 ({ca_url}): {e}")
+            continue
+
+        if not raw_bytes:
+            continue
+
+        # 兼容 PEM 与 DER（常见 .cer/.crt/.der）两种编码格式
+        try:
+            if b"-----BEGIN CERTIFICATE-----" in raw_bytes:
+                cert_pem = raw_bytes.decode("utf-8", errors="strict")
+            else:
+                cert_pem = ssl.DER_cert_to_PEM_cert(raw_bytes)
+        except Exception as e:
+            logger.warning(f"⚠️ 转换 AIA 证书为 PEM 失败 ({ca_url}): {e}")
+            continue
+
+        cert_info = _decode_pem_cert(cert_pem)
+        if not cert_info or not cert_info.get("subject"):
+            logger.warning(f"⚠️ 无法解析下载的 AIA 证书，已跳过: {ca_url}")
+            continue
+
+        # 关键安全校验：严禁将自签名根证书加入信任库
+        if cert_info.get("subject") == cert_info.get("issuer"):
+            logger.debug(f"跳过 AIA 返回的自签名根证书: {ca_url}")
+            continue
+
+        if cert_pem not in intermediates:
+            intermediates.append(cert_pem)
+            logger.debug(f"已获取 AIA 中间证书: {ca_url} (issuer={cert_info.get('issuer')})")
+            # 继续向上追溯上一级中间证书或交叉签名证书
+            for next_url in cert_info.get("caIssuers") or ():
+                if next_url not in visited_urls:
+                    queue.append(next_url)
+
+    return intermediates
+
+
+def _get_cached_aia_ca_bundle(host: str, port: int = 443) -> Optional[str]:
+    """线程安全地读取已缓存且仍存在于磁盘的 AIA 补全 CA bundle 路径。
+
+    Args:
+        host: 目标服务器域名。
+        port: 目标服务器 TLS 端口，默认 443。
+
+    Returns:
+        命中有效缓存返回临时 PEM 文件路径，否则返回 None。
+    """
+    key = (host.strip().lower(), port)
+    with _aia_lock:
+        cached = _aia_ca_bundles.get(key)
+        if cached and os.path.exists(cached):
+            return cached
+        if cached:
+            _aia_ca_bundles.pop(key, None)
+    return None
+
+
+def _get_aia_ca_bundle(host: str, port: int = 443) -> Optional[str]:
+    """获取或构建补全了 AIA 中间证书的临时 CA bundle，并执行严格 TLS 校验自检。
+
+    只有当使用“基础 CA bundle + 下载到的中间证书”对目标主机完成完整证书链
+    与主机名严格校验后，才会缓存并返回该临时文件路径；校验失败会立即删除临时文件。
+
+    Args:
+        host: 目标服务器域名。
+        port: 目标服务器 TLS 端口，默认 443。
+
+    Returns:
+        通过严格自检的临时 CA bundle 文件路径；补全或校验失败则返回 None。
+    """
+    normalized_host = host.strip().lower()
+    key = (normalized_host, port)
+
+    with _aia_lock:
+        cached = _aia_ca_bundles.get(key)
+        if cached and os.path.exists(cached):
+            return cached
+        if cached:
+            _aia_ca_bundles.pop(key, None)
+
+        intermediates = _fetch_aia_intermediates(normalized_host, port)
+        if not intermediates:
+            return None
+
+        # 优先尊重用户自定义的 CA bundle 环境变量，否则回退到 certifi 默认根证书库
+        base_ca_path = (
+            os.environ.get("REQUESTS_CA_BUNDLE")
+            or os.environ.get("CURL_CA_BUNDLE")
+            or certifi.where()
+        )
+        try:
+            with open(base_ca_path, "r", encoding="utf-8") as cf:
+                base_ca_pem = cf.read()
+        except Exception as e:
+            logger.warning(f"⚠️ 读取基础 CA 证书库失败 ({base_ca_path}): {e}")
+            return None
+
+        bundle_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".pem",
+                prefix="euserv_aia_",
+                delete=False,
+                encoding="utf-8",
+            ) as bundle_file:
+                bundle_file.write(base_ca_pem.rstrip() + "\n\n" + "\n".join(intermediates) + "\n")
+                bundle_path = bundle_file.name
+
+            # 严格校验自检：启用主机名校验与完整信任链校验，确认补全后的 bundle 确实可信
+            verify_ctx = ssl.create_default_context(cafile=bundle_path)
+            with socket.create_connection((normalized_host, port), timeout=REQUEST_TIMEOUT[0]) as sock:
+                with verify_ctx.wrap_socket(sock, server_hostname=normalized_host):
+                    pass
+        except Exception as e:
+            logger.warning(f"⚠️ AIA 中间证书补全后严格 TLS 校验仍失败 ({normalized_host}:{port}): {e}")
+            if bundle_path:
+                try:
+                    os.remove(bundle_path)
+                except OSError:
+                    pass
+            return None
+
+        _aia_ca_bundles[key] = bundle_path
+        logger.info(
+            f"🔐 已为 {normalized_host}:{port} 通过 AIA 补全 {len(intermediates)} 张中间证书，并通过严格 TLS 校验"
+        )
+        return bundle_path
 
 
 # ============== 配置数据类 ==============
@@ -562,6 +890,10 @@ class EUserv:
     def __init__(self, config: AccountConfig):
         self.config = config
         self.session = requests.Session()
+        # 若此前已为 support.euserv.com 构建并验证过 AIA 中间证书 bundle，则直接复用
+        cached_bundle = _get_cached_aia_ca_bundle("support.euserv.com", 443)
+        if cached_bundle:
+            self.session.verify = cached_bundle
         self.sess_id: Optional[str] = None
         self.c_id: Optional[str] = None
         os.makedirs(self.COOKIE_DIR, exist_ok=True)
@@ -651,7 +983,26 @@ class EUserv:
     def _perform_login_flow(self, headers: Dict[str, str], url: str, captcha_url: str,
                             pin_trigger_utc: datetime) -> Tuple[requests.Response, BeautifulSoup, str]:
         """执行登录表单及可选验证码提交流程，返回最终响应、解析树和 sess_id"""
-        sess = self.session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+        try:
+            sess = self.session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+        except requests.exceptions.SSLError as ssl_err:
+            # 当服务端漏发中间证书导致 TLS 校验失败时，尝试通过 AIA 自动补全中间证书并保持严格校验
+            parsed = urlparse(url)
+            host = parsed.hostname
+            port = parsed.port or 443
+            if host and self.session.verify is True:
+                logger.warning(
+                    f"⚠️ 检测到 {host}:{port} SSL 证书校验失败，尝试通过 AIA 自动补全缺失的中间证书..."
+                )
+                bundle_path = _get_aia_ca_bundle(host, port)
+                if bundle_path:
+                    # 应用到整个会话，后续登录、验证码、PIN、资料更新及续期请求均沿用该严格校验 CA bundle
+                    self.session.verify = bundle_path
+                    sess = self.session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+                else:
+                    raise ssl_err
+            else:
+                raise ssl_err
         sess.raise_for_status()
 
         sess_id_match = re.search(r'sess_id["\']?\s*[:=]\s*["\']?([a-zA-Z0-9]{30,100})["\']?', sess.text)
