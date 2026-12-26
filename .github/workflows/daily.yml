@@ -18,17 +18,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
 
       - name: Restore trusted device cookies
         id: restore-cookies
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: cookies
           key: euserv-cookies-
@@ -110,7 +110,7 @@ jobs:
           always() &&
           hashFiles('cookies/**') != '' &&
           steps.restore-cookies.outputs.cache-matched-key != format('euserv-cookies-{0}', hashFiles('cookies/**'))
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: cookies
           key: euserv-cookies-${{ hashFiles('cookies/**') }}
