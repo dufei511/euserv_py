@@ -23,7 +23,7 @@ import logging
 from typing import Dict, List, Tuple, Optional, Set
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 try:
     from zoneinfo import ZoneInfo
@@ -58,7 +58,7 @@ TELEGRAM_MAX_LENGTH: int = 4000
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
 
 # 全局 OCR 实例（懒加载 + 线程安全，避免信任 Cookie 免密登录时额外占用内存与启动时间）
@@ -176,6 +176,42 @@ def get_berlin_now() -> datetime:
     dst_end = _last_sunday_utc(utc_now.year, 10)
     offset_hours = 2 if dst_start <= utc_now < dst_end else 1
     return utc_now.astimezone(timezone(timedelta(hours=offset_hours)))
+
+
+def get_beijing_now() -> datetime:
+    """获取北京时间（UTC+8），用于通知消息展示直观的本地时间。
+
+    Returns:
+        带 UTC+8 时区信息的当前 datetime 对象。
+    """
+    return datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8)))
+
+
+def _mask_email(email: str) -> str:
+    """对日志输出的邮箱地址进行脱敏处理，避免在公开 CI 日志中暴露完整账号。
+
+    规则：
+    - 本地部分长度 > 2 时保留前 2 位，其余替换为 `***`（如 `yubinbinhao@gmail.com` -> `yu***@gmail.com`）。
+    - 本地部分长度 <= 2 时保留第 1 位（如 `ab@x.com` -> `a***@x.com`）。
+    - 非标准邮箱字符串则按安全前缀截断返回。
+
+    Args:
+        email: 原始邮箱地址。
+
+    Returns:
+        脱敏后的邮箱字符串。
+    """
+    raw = (email or "").strip()
+    if not raw:
+        return "***"
+    if "@" not in raw:
+        return f"{raw[:2]}***" if len(raw) > 2 else "***"
+    local, domain = raw.split("@", 1)
+    if len(local) <= 2:
+        masked_local = f"{local[:1]}***" if local else "***"
+    else:
+        masked_local = f"{local[:2]}***"
+    return f"{masked_local}@{domain}"
 
 
 def resolve_imap_server(email: str) -> str:
@@ -364,26 +400,61 @@ def _fetch_aia_intermediates(
             continue
 
         try:
-            with requests.get(ca_url, timeout=REQUEST_TIMEOUT, stream=True) as resp:
-                if resp.status_code != 200:
-                    logger.warning(f"⚠️ 下载 AIA 中间证书失败: {ca_url} (HTTP {resp.status_code})")
-                    continue
-                # 最多读取 AIA_MAX_CERT_BYTES + 1 字节，用于检测并拒绝超大响应
-                chunks: List[bytes] = []
-                total_bytes = 0
-                oversized = False
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if not chunk:
+            # 关闭自动重定向并手工逐跳校验 Location，防止服务端通过 30x 跳转到内网/非 HTTP 协议绕过 SSRF 防护
+            current_url = ca_url
+            raw_bytes = b""
+            max_redirects = 3
+            fetch_ok = False
+            for redirect_step in range(max_redirects + 1):
+                if not _is_safe_aia_url(current_url):
+                    logger.warning(f"⚠️ 跳过不安全的 AIA 证书地址: {current_url}")
+                    break
+                with requests.get(
+                    current_url,
+                    timeout=REQUEST_TIMEOUT,
+                    stream=True,
+                    allow_redirects=False,
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location")
+                        if not location:
+                            logger.warning(f"⚠️ AIA 响应返回重定向但缺少 Location: {current_url}")
+                            break
+                        if redirect_step >= max_redirects:
+                            logger.warning(f"⚠️ AIA 重定向次数超过上限 ({max_redirects})，已跳过: {ca_url}")
+                            break
+                        next_url = urljoin(current_url, location.strip())
+                        if not _is_safe_aia_url(next_url):
+                            logger.warning(f"⚠️ 拦截不安全的 AIA 重定向目标: {current_url} -> {next_url}")
+                            break
+                        current_url = next_url
+                        visited_urls.add(current_url)
                         continue
-                    total_bytes += len(chunk)
-                    if total_bytes > AIA_MAX_CERT_BYTES:
-                        oversized = True
+                    if resp.status_code != 200:
+                        logger.warning(f"⚠️ 下载 AIA 中间证书失败: {current_url} (HTTP {resp.status_code})")
                         break
-                    chunks.append(chunk)
-                if oversized:
-                    logger.warning(f"⚠️ AIA 证书响应超过大小上限 ({AIA_MAX_CERT_BYTES} bytes)，已跳过: {ca_url}")
-                    continue
-                raw_bytes = b"".join(chunks)
+                    # 最多读取 AIA_MAX_CERT_BYTES + 1 字节，用于检测并拒绝超大响应
+                    chunks: List[bytes] = []
+                    total_bytes = 0
+                    oversized = False
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if not chunk:
+                            continue
+                        total_bytes += len(chunk)
+                        if total_bytes > AIA_MAX_CERT_BYTES:
+                            oversized = True
+                            break
+                        chunks.append(chunk)
+                    if oversized:
+                        logger.warning(
+                            f"⚠️ AIA 证书响应超过大小上限 ({AIA_MAX_CERT_BYTES} bytes)，已跳过: {current_url}"
+                        )
+                        break
+                    raw_bytes = b"".join(chunks)
+                    fetch_ok = True
+                    break
+            if not fetch_ok:
+                continue
         except Exception as e:
             logger.warning(f"⚠️ 下载 AIA 中间证书异常 ({ca_url}): {e}")
             continue
@@ -561,22 +632,42 @@ def load_global_config() -> GlobalConfig:
 
 def load_accounts_from_env() -> List[AccountConfig]:
     """
-    动态从环境变量加载账号，支持任意数量。
+    动态扫描环境变量加载所有有效账号，支持任意数量且兼容非连续编号。
     第 1 个账号：EUSERV_EMAIL / EUSERV_PASSWORD / EMAIL_PIN / EMAIL_PASS / IMAP_SERVER
     第 N 个账号：EUSERV_EMAILN / EUSERV_PASSWORDN / EMAIL_PINN / EMAIL_PASSN / IMAP_SERVERN（N >= 2）
-    只要 EUSERV_EMAIL 存在即继续读取，遇到第一个空缺则停止。
+
+    改进点：扫描所有匹配 `^EUSERV_EMAIL(\\d*)$` 的环境变量并按数字编号升序读取，
+    避免用户删除中间某个账号后导致后续编号账号被静默截断。
+
+    Returns:
+        已加载且密码非空的 AccountConfig 列表。
     """
+    matched_entries: List[Tuple[int, str]] = []
+    for env_key in os.environ.keys():
+        m = re.fullmatch(r"EUSERV_EMAIL(\d*)", env_key)
+        if not m:
+            continue
+        suffix = m.group(1)
+        # 空后缀对应 1 号账号；其他数字后缀按整数值排序，避免 '10' 排在 '2' 前面
+        index = 1 if suffix == "" else int(suffix)
+        matched_entries.append((index, suffix))
+
+    matched_entries.sort(key=lambda item: item[0])
+
     accounts: List[AccountConfig] = []
-    i = 1
-    while True:
-        suffix = "" if i == 1 else str(i)
-        email = os.getenv(f"EUSERV_EMAIL{suffix}")
-        if not email or not email.strip():
-            break
-        password = os.getenv(f"EUSERV_PASSWORD{suffix}")
-        if not password or not password.strip():
-            logger.warning(f"⚠️ 账号 #{i} ({email.strip()}) 未配置 EUSERV_PASSWORD{suffix}，已跳过该账号")
-            i += 1
+    seen_indices: Set[int] = set()
+    for index, suffix in matched_entries:
+        if index in seen_indices:
+            continue
+        seen_indices.add(index)
+        email = (os.getenv(f"EUSERV_EMAIL{suffix}") or "").strip()
+        if not email:
+            continue
+        password = (os.getenv(f"EUSERV_PASSWORD{suffix}") or "").strip()
+        if not password:
+            logger.warning(
+                f"⚠️ 账号 #{index} ({_mask_email(email)}) 未配置 EUSERV_PASSWORD{suffix}，已跳过该账号"
+            )
             continue
         accounts.append(AccountConfig(
             email=email,
@@ -585,12 +676,7 @@ def load_accounts_from_env() -> List[AccountConfig]:
             email_password=os.getenv(f"EMAIL_PASS{suffix}", ""),
             imap_server=os.getenv(f"IMAP_SERVER{suffix}", ""),
         ))
-        i += 1
     return accounts
-
-
-GLOBAL_CONFIG = load_global_config()
-ACCOUNTS = load_accounts_from_env()
 
 
 # 数字字符纠正映射表（用于操作数）—— 模块级常量，避免每次调用重建
@@ -615,153 +701,229 @@ _OPERATOR_CORRECTIONS: Dict[str, str] = {
 }
 
 
+def _correct_digits(text: str) -> str:
+    """仅对运算操作数文本执行易混淆字符到数字的映射纠偏。
+
+    Args:
+        text: 仅包含数字或易混淆字母的操作数字符串。
+
+    Returns:
+        替换后的字符串（若仍含无法映射的字符，调用方需用 `.isdigit()` 二次校验）。
+    """
+    return "".join(_DIGIT_CORRECTIONS.get(ch, ch) for ch in text)
+
+
+def _preprocess_captcha_variants(raw_bytes: bytes) -> List[Tuple[str, bytes]]:
+    """基于 EUserv Securimage 实测 RGB 色域生成多视图验证码图像（保留原始画布尺寸）。
+
+    实测色彩特征：
+    - 字符主体：亮橙色 `RGB~(224..240, 128..160, 40..80)`
+    - 干扰线与噪点：深橙色 `RGB~(210..240, 95..120, 0..28)`
+
+    生成的互补视图（按优先级排列）：
+    1. `aa_rgb`：精确色域分离 + 连通域去小噪点，保留抗锯齿字符边缘并过滤深橙干扰线；
+    2. `bin_close`：对去噪后的二值掩码做轻量 2x2 闭运算，修补干扰线穿过字符造成的 1px 断笔；
+    3. `raw`：原始图片兜底，防止 EUserv 后续调整验证码配色时整体失效。
+
+    Args:
+        raw_bytes: 从服务端下载的原始验证码图片字节流。
+
+    Returns:
+        `(视图名称, PNG或原始图片字节)` 的列表。
+    """
+    variants: List[Tuple[str, bytes]] = []
+    try:
+        import numpy as np
+
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        arr = np.array(img, dtype=np.int16)
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+
+        # 排除接近纯白的背景，同时严格剔除深橙色干扰线/噪点（B < 30 且 G < 120）
+        is_not_white = ~((r > 240) & (g > 235) & (b > 225))
+        text_mask = (r > 195) & (g >= 120) & (g <= 220) & (b >= 30) & (b <= 140) & is_not_white
+        fg = np.where(text_mask, 255, 0).astype(np.uint8)
+
+        try:
+            import cv2
+
+            # 连通域滤波：移除面积 < 12px 的孤立噪点，保留原始画布避免拉伸失真
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+            despeckled = np.zeros_like(fg)
+            for lbl in range(1, num_labels):
+                if stats[lbl, cv2.CC_STAT_AREA] >= 12:
+                    despeckled[labels == lbl] = 255
+
+            # 视图 1：保留抗锯齿边缘的彩图（白底），同时严格剔除深橙色干扰线像素
+            noise_line = (r > 190) & (g < 122) & (b < 32)
+            keep_aa = (cv2.dilate(despeckled, np.ones((3, 3), np.uint8)) > 0) & (~noise_line)
+            aa_rgb = np.full(arr.shape, 255, dtype=np.uint8)
+            aa_rgb[keep_aa] = arr[keep_aa].astype(np.uint8)
+            buf_aa = io.BytesIO()
+            Image.fromarray(aa_rgb, mode="RGB").save(buf_aa, format="PNG")
+            variants.append(("aa_rgb", buf_aa.getvalue()))
+
+            # 视图 2：2x2 轻微闭运算二值图（黑字白底），弥合干扰线切割造成的 1px 断笔
+            closed = cv2.morphologyEx(despeckled, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+            buf_bin = io.BytesIO()
+            Image.fromarray(255 - closed, mode="L").save(buf_bin, format="PNG")
+            variants.append(("bin_close", buf_bin.getvalue()))
+        except ImportError:
+            # 无 cv2 时回退到纯 numpy/PIL 色域分离视图
+            aa_rgb = np.full(arr.shape, 255, dtype=np.uint8)
+            aa_rgb[text_mask] = arr[text_mask].astype(np.uint8)
+            buf_aa = io.BytesIO()
+            Image.fromarray(aa_rgb, mode="RGB").save(buf_aa, format="PNG")
+            variants.append(("aa_rgb", buf_aa.getvalue()))
+
+            buf_bin = io.BytesIO()
+            Image.fromarray(255 - fg, mode="L").save(buf_bin, format="PNG")
+            variants.append(("bin_close", buf_bin.getvalue()))
+    except Exception as e:
+        logger.debug(f"验证码图像多视图预处理失败，回退仅使用原图: {e}")
+
+    # 视图 3：原图兜底，确保配色改版时仍可识别
+    variants.append(("raw", raw_bytes))
+    return variants
+
+
+def _parse_captcha_text(raw_text: str) -> Optional[Tuple[str, int]]:
+    """解析单次 OCR 识别文本并返回 `(标准化答案, 置信度优先级)`；无效结果返回 None。
+
+    采用“先拆分运算符与操作数，再各自纠偏”的两级解析策略，避免对整串做数字替换时
+    把中间运算符（如 `I/l/|` 对应的减号）误改成数字 `1`。
+
+    置信度优先级说明：
+    - 3：包含明确运算符（`+ - × * / ÷ : x X`）且左右操作数纠偏后合法的多位/单位四则运算；
+    - 2：标准 3 位运算纠偏、多位易混淆运算符（`T/t/F/f/r/I/i/l/|`）运算，或 5~8 位纯字母数字验证码；
+    - 1：移除噪点字符后恢复出的明确四则运算。
+
+    Args:
+        raw_text: OCR 返回的原始字符串。
+
+    Returns:
+        合法时返回 `(答案字符串, 置信度优先级)`；明显无效/破损时返回 None。
+    """
+    cleaned = (raw_text or "").strip().replace(" ", "")
+    text_len = len(cleaned)
+    if text_len < 3:
+        return None
+
+    # 优先级 3：先按明确运算符拆分，再分别对左右操作数做数字纠偏（如 1I+3 -> 11 + 3 = 14）
+    explicit_match = re.fullmatch(r"([0-9A-Za-z|]+)([+\-×*/÷:xX])([0-9A-Za-z|]+)", cleaned)
+    if explicit_match:
+        left_raw, op_raw, right_raw = explicit_match.groups()
+        left_str = _correct_digits(left_raw)
+        right_str = _correct_digits(right_raw)
+        op_char = _OPERATOR_CORRECTIONS.get(op_raw, op_raw)
+        if left_str.isdigit() and right_str.isdigit():
+            result = calculate_operation(int(left_str), op_char, int(right_str), cleaned, silent=True)
+            if result is not None:
+                return result, 3
+
+    # 优先级 2A：标准 3 位格式（左数字、中运算符、右数字），兼容 0x1 / 7t5 / 9l4 等
+    if text_len == 3:
+        left_str = _correct_digits(cleaned[0])
+        right_str = _correct_digits(cleaned[2])
+        op_char = _OPERATOR_CORRECTIONS.get(cleaned[1], cleaned[1])
+        if left_str.isdigit() and right_str.isdigit():
+            result = calculate_operation(int(left_str), op_char, int(right_str), cleaned, silent=True)
+            if result is not None:
+                return result, 2
+
+    # 优先级 2B：多位数的易混淆运算符（如 12I3 -> 12 - 3 = 9，12T3 -> 12 + 3 = 15）
+    # 限制左右操作数长度 <= 2，避免把含 t/l/i 的 5~6 位字母数字验证码误判为运算式
+    fuzzy_match = re.fullmatch(r"([0-9A-Za-z|]{1,2})([TtFfrIil|])([0-9A-Za-z|]{1,2})", cleaned)
+    if fuzzy_match:
+        left_raw, op_raw, right_raw = fuzzy_match.groups()
+        left_str = _correct_digits(left_raw)
+        right_str = _correct_digits(right_raw)
+        op_char = _OPERATOR_CORRECTIONS.get(op_raw, op_raw)
+        if left_str.isdigit() and right_str.isdigit():
+            result = calculate_operation(int(left_str), op_char, int(right_str), cleaned, silent=True)
+            if result is not None:
+                return result, 2
+
+    # 优先级 2C：纯字母数字验证码（实测 EUserv 常见 5~6 位，放宽至 5~8 位兼容）
+    if re.fullmatch(r"[A-Za-z0-9]{5,8}", cleaned):
+        return cleaned.upper(), 2
+
+    # 优先级 1：移除噪点字符后重新匹配明确运算符（补全 x/X/: 避免误删乘号/除号，如 a3x4 -> 12）
+    stripped_math = re.sub(r"[^0-9+\-×*/÷:xX]", "", cleaned)
+    if stripped_math and stripped_math != cleaned:
+        fallback_match = re.fullmatch(r"(\d+)([+\-×*/÷:xX])(\d+)", stripped_math)
+        if fallback_match:
+            left_str, op_raw, right_str = fallback_match.groups()
+            op_char = _OPERATOR_CORRECTIONS.get(op_raw, op_raw)
+            result = calculate_operation(int(left_str), op_char, int(right_str), cleaned, silent=True)
+            if result is not None:
+                return result, 1
+
+    # 无法识别为合法运算式或 5~8 位字母数字时返回 None，避免向服务器提交无效答案消耗重试次数
+    return None
+
+
 def recognize_and_calculate(captcha_image_url: str, session: requests.Session) -> Optional[str]:
-    """识别并计算验证码（线程安全）"""
+    """下载验证码并使用多视图预处理 + 投票共识机制识别并计算结果（线程安全）。
 
-    def aggressive_digit_convert(text: str) -> str:
-        """激进的数字转换：尽可能把所有字符转为数字"""
-        result = []
-        for char in text:
-            if char.isdigit():
-                result.append(char)
-            elif char in _DIGIT_CORRECTIONS:
-                result.append(_DIGIT_CORRECTIONS[char])
-            elif char.upper() in _DIGIT_CORRECTIONS:
-                result.append(_DIGIT_CORRECTIONS[char.upper()])
-            else:
-                result.append(char)
-        return ''.join(result)
+    Args:
+        captcha_image_url: 验证码图片 URL。
+        session: 已配置 Cookie/TLS 的 requests.Session 实例。
 
+    Returns:
+        成功识别并返回有效答案时返回字符串；所有视图均无法解析出合法答案时返回 None。
+    """
     logger.info("正在处理验证码...")
     try:
-        logger.debug("尝试自动识别验证码...")
         response = session.get(captcha_image_url, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
-        img = Image.open(io.BytesIO(response.content)).convert('RGB')
-
-        # 颜色过滤 + 二值化 + 去边框（优先使用 numpy 向量化一步处理）
-        border = 10
-        threshold = 200
-        try:
-            import numpy as np
-            arr = np.array(img, dtype=np.uint8)
-            # 保留橙色文字 (R>200, 100<G<220, B<80)，其余噪点置白
-            fg_mask = (arr[:, :, 0] > 200) & (arr[:, :, 1] > 100) & (arr[:, :, 1] < 220) & (arr[:, :, 2] < 80)
-            # 橙色文字灰度值 < 200，二值化后前景为 0（黑），背景为 255（白）
-            gray = np.where(fg_mask, 0, 255).astype(np.uint8)
-            # 去除四周 10px 边框
-            gray[:border, :] = 255
-            gray[-border:, :] = 255
-            gray[:, :border] = 255
-            gray[:, -border:] = 255
-            img = Image.fromarray(gray, mode='L').point(lambda x: 0 if x < threshold else 255, '1')
-        except ImportError:
-            # numpy 不可用时回退到逐像素处理
-            pixels = img.load()
-            width, height = img.size
-            for x in range(width):
-                for y in range(height):
-                    r, g, b = pixels[x, y]
-                    if not (r > 200 and 100 < g < 220 and b < 80):
-                        pixels[x, y] = (255, 255, 255)
-            img = img.convert('L').point(lambda x: 0 if x < threshold else 255, '1')
-            pixels = img.load()
-            for x in range(width):
-                for y in range(height):
-                    if x < border or x >= width - border or y < border or y >= height - border:
-                        pixels[x, y] = 255
-
-        output = io.BytesIO()
-        img.save(output, format='PNG')
-        processed_bytes = output.getvalue()
-
-        # OCR 识别（懒加载 + 加锁保证线程安全）
+        variants = _preprocess_captcha_variants(response.content)
         ocr_engine = _get_ocr()
-        with _ocr_lock:
-            text = ocr_engine.classification(processed_bytes, png_fix=True).strip()
 
-        logger.debug(f"OCR 原始识别: {text}")
+        # 收集每个视图的合法候选：(view_priority, view_name, raw_text, answer, confidence)
+        candidates: List[Tuple[int, str, str, str, int]] = []
+        total_views = len(variants)
+        for idx, (view_name, img_bytes) in enumerate(variants):
+            # 视图顺序优先级：aa_rgb > bin_close > raw
+            view_priority = total_views - idx
+            with _ocr_lock:
+                raw_text = ocr_engine.classification(img_bytes, png_fix=True).strip()
+            parsed = _parse_captcha_text(raw_text)
+            if parsed is not None:
+                answer, confidence = parsed
+                candidates.append((view_priority, view_name, raw_text, answer, confidence))
+                logger.info(
+                    f"OCR 视图[{view_name}]: 原始='{raw_text}' -> 解析='{answer}' (置信度={confidence})"
+                )
+            else:
+                logger.debug(f"OCR 视图[{view_name}]: 原始='{raw_text}' -> 无效结果，已跳过")
 
-        # 预处理：去除空格
-        raw_text = text.strip().replace(' ', '')
-        text_len = len(raw_text)
+        if not candidates:
+            logger.warning("⚠️ 所有 OCR 视图均未解析出合法验证码，跳过本次提交并重新拉取")
+            return None
 
-        logger.info(f"验证码长度: {text_len}, 内容: {raw_text}")
+        # 共识投票：统计每个答案的票数、最高置信度与最早命中的视图优先级
+        stats: Dict[str, List[int]] = {}
+        for view_priority, _, _, answer, confidence in candidates:
+            if answer not in stats:
+                stats[answer] = [1, confidence, view_priority]
+            else:
+                stats[answer][0] += 1
+                stats[answer][1] = max(stats[answer][1], confidence)
+                stats[answer][2] = max(stats[answer][2], view_priority)
 
-        # ===== 情况1：长度 >= 6，按纯字母数字验证码处理 =====
-        if text_len >= 6:
-            logger.info(f"检测到 >= 6 位验证码，按纯字母数字处理: {raw_text}")
-            return raw_text.upper()  # 统一大写返回
+        # 优先选择得票 >= 2 的共识结果；无共识时取 (置信度, 视图优先级) 最高项
+        has_consensus = any(v[0] >= 2 for v in stats.values())
+        if has_consensus:
+            best_answer = max(stats.keys(), key=lambda ans: (stats[ans][0], stats[ans][1], stats[ans][2]))
+            votes, conf, _ = stats[best_answer]
+            logger.info(f"✅ OCR 多视图共识结果: '{best_answer}' (票数={votes}/{total_views}, 置信度={conf})")
+        else:
+            best_answer = max(stats.keys(), key=lambda ans: (stats[ans][1], stats[ans][2]))
+            _, conf, _ = stats[best_answer]
+            logger.info(f"✅ OCR 最佳候选结果: '{best_answer}' (无多数共识, 置信度={conf})")
 
-        # ===== 情况2：长度 < 6，按运算验证码处理 =====
-        logger.info(f"检测到 < 6 位验证码，按运算验证码处理: {raw_text}")
-
-        # 尝试多种解析策略
-        # 策略1：标准3位格式 (数字 运算符 数字)
-        if text_len == 3:
-            left_char, mid_char, right_char = raw_text[0], raw_text[1], raw_text[2]
-
-            # 左右转数字，中间转运算符
-            left_corrected = _DIGIT_CORRECTIONS.get(left_char, left_char)
-            right_corrected = _DIGIT_CORRECTIONS.get(right_char, right_char)
-            op_char = _OPERATOR_CORRECTIONS.get(mid_char, mid_char)
-
-            logger.debug(f"3位纠正: '{left_char}'→'{left_corrected}' '{mid_char}'→'{op_char}' '{right_char}'→'{right_corrected}'")
-
-            if left_corrected.isdigit() and right_corrected.isdigit():
-                result = calculate_operation(int(left_corrected), op_char, int(right_corrected), raw_text)
-                if result is not None:
-                    return result
-
-        # 策略2：正则匹配运算表达式（支持多位数）
-        corrected_text = raw_text
-        for old, new in _DIGIT_CORRECTIONS.items():
-            corrected_text = corrected_text.replace(old, new)
-
-        pattern = r'^(\d+)([+\-×*/÷:xX])(\d+)$'
-        match = re.match(pattern, corrected_text)
-
-        if match:
-            left_str, op, right_str = match.groups()
-            op = _OPERATOR_CORRECTIONS.get(op, op)
-
-            left = int(left_str)
-            right = int(right_str)
-
-            logger.debug(f"正则匹配成功: {left} {op} {right}")
-            result = calculate_operation(left, op, right, raw_text)
-            if result is not None:
-                return result
-
-        # 策略3：激进纠正 - 强制把所有非数字转为数字，再尝试解析
-        logger.warning("常规解析失败，尝试激进纠正...")
-        aggressive_text = aggressive_digit_convert(raw_text)
-        logger.debug(f"激进纠正结果: {raw_text} → {aggressive_text}")
-
-        if aggressive_text.isdigit() and len(aggressive_text) >= 3:
-            if len(aggressive_text) == 3:
-                left = int(aggressive_text[0])
-                right = int(aggressive_text[2])
-                for op in ['+', '-', '×', '/']:
-                    result = calculate_operation(left, op, right, raw_text, silent=True)
-                    if result is not None and 0 <= int(result) <= 20:
-                        logger.info(f"激进推断成功: {left} {op} {right} = {result}")
-                        return result
-
-        # 策略4：移除所有非数字非运算符字符后解析
-        if not aggressive_text.isdigit():
-            logger.warning(f"包含无法转换的字符: {aggressive_text}")
-            cleaned = re.sub(r'[^0-9+\-×*/÷]', '', corrected_text)
-            match = re.match(r'^(\d+)([+\-×*/÷])(\d+)$', cleaned)
-            if match:
-                left_str, op, right_str = match.groups()
-                result = calculate_operation(int(left_str), op, int(right_str), raw_text)
-                if result is not None:
-                    logger.info(f"清理后解析成功: {cleaned}")
-                    return result
-
-        logger.warning(f"所有解析策略均失败，返回原始文本: {raw_text}")
-        return raw_text
+        return best_answer
 
     except Exception as e:
         logger.error(f"验证码识别发生错误: {e}", exc_info=True)
@@ -831,7 +993,7 @@ def get_euserv_pin(email: str, email_password: str, imap_server: str,
             time.sleep(retry_interval)
 
         try:
-            logger.info(f"正在从邮箱 {email} 获取 PIN 码（第 {attempt}/{max_retries} 次）...")
+            logger.info(f"正在从邮箱 {_mask_email(email)} 获取 PIN 码（第 {attempt}/{max_retries} 次）...")
             with MailBox(imap_server, timeout=IMAP_TIMEOUT).login(email, email_password) as mailbox:
                 # 拉取最新 3 封来自 EUserv 的 PIN 邮件，结合 UID 去重与时间过滤
                 for msg in mailbox.fetch(AND(from_='no-reply@euserv.com', body='PIN'), limit=3, reverse=True):
@@ -919,10 +1081,40 @@ class EUserv:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
+    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+        """统一封装会话请求，并在服务端漏发中间证书时自动触发 AIA 严格校验补全。
+
+        Args:
+            method: HTTP 请求方法（如 `'GET'` / `'POST'`）。
+            url: 目标请求 URL。
+            **kwargs: 透传给 `requests.Session.request` 的参数；未指定时默认使用 `REQUEST_TIMEOUT`。
+
+        Returns:
+            服务器返回的 `requests.Response` 对象。
+        """
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+        try:
+            return self.session.request(method, url, **kwargs)
+        except requests.exceptions.SSLError as ssl_err:
+            parsed = urlparse(url)
+            host = parsed.hostname
+            port = parsed.port or 443
+            if host and self.session.verify is True:
+                logger.warning(
+                    f"⚠️ 检测到 {host}:{port} SSL 证书校验失败，尝试通过 AIA 自动补全缺失的中间证书..."
+                )
+                bundle_path = _get_aia_ca_bundle(host, port)
+                if bundle_path:
+                    # 绑定到整个会话，后续请求均沿用严格校验的补全 CA bundle
+                    self.session.verify = bundle_path
+                    return self.session.request(method, url, **kwargs)
+            raise ssl_err
+
     def _save_cookies(self) -> None:
-        """将当前 session 的持久化 Cookie 保存到文件（保留完整属性并限制文件权限）"""
+        """仅持久化带未来过期时间的长期信任设备 Cookie，使用原子替换写入并限制文件权限。"""
         try:
             now_ts = time.time()
+            # 排除 expires 为 None 的会话 Cookie（如 PHPSESSID），避免下次误判为已存在信任设备 Cookie
             cookies = [
                 {
                     'name':    c.name,
@@ -933,21 +1125,44 @@ class EUserv:
                     'secure':  bool(c.secure),
                 }
                 for c in self.session.cookies
-                if c.expires is None or c.expires > now_ts
+                if c.expires is not None and c.expires > now_ts
             ]
-            with open(self.cookie_file, 'w', encoding='utf-8') as f:
-                json.dump(cookies, f)
+            if not cookies:
+                logger.debug("当前会话无持久化信任设备 Cookie（仅含临时会话 Cookie），跳过保存")
+                return
+
+            tmp_path: Optional[str] = None
             try:
-                os.chmod(self.cookie_file, 0o600)
-            except OSError:
-                pass
+                with tempfile.NamedTemporaryFile(
+                    mode='w',
+                    dir=self.COOKIE_DIR,
+                    prefix='.cookie_',
+                    suffix='.tmp',
+                    delete=False,
+                    encoding='utf-8',
+                ) as tmp_file:
+                    json.dump(cookies, tmp_file)
+                    tmp_path = tmp_file.name
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, self.cookie_file)
+                tmp_path = None
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
             self._has_saved_cookie = True
-            logger.info(f"✅ 信任设备 Cookie 已保存: {self.cookie_file}")
+            logger.info(f"✅ 已保存 {len(cookies)} 个持久化信任设备 Cookie: {self.cookie_file}")
         except Exception as e:
             logger.warning(f"⚠️ 保存 Cookie 失败: {e}")
 
     def _load_cookies(self) -> None:
-        """从文件加载未过期的 Cookie 到 session，兼容旧版 name→value 格式"""
+        """从文件加载未过期的持久化 Cookie 到 session，兼容旧版 name→value 格式。"""
         if not os.path.exists(self.cookie_file):
             return
         try:
@@ -962,7 +1177,8 @@ class EUserv:
             elif isinstance(cookies, list):
                 for c in cookies:
                     expires = c.get('expires')
-                    if expires is not None and expires <= now_ts:
+                    # 严格跳过无过期时间（临时会话）或已过期的 Cookie，防止 _has_saved_cookie 误判导致并发串码
+                    if expires is None or expires <= now_ts:
                         continue
                     cookie_obj = requests.cookies.create_cookie(
                         name=c['name'],
@@ -977,32 +1193,20 @@ class EUserv:
             if loaded_count > 0:
                 self._has_saved_cookie = True
                 logger.info(f"🍪 已加载 {loaded_count} 个信任设备 Cookie，有效期内登录将跳过 PIN 验证")
+            else:
+                logger.debug("本地 Cookie 文件中无有效的持久化信任设备 Cookie")
         except Exception as e:
             logger.warning(f"⚠️ 加载 Cookie 失败: {e}")
 
     def _perform_login_flow(self, headers: Dict[str, str], url: str, captcha_url: str,
-                            pin_trigger_utc: datetime) -> Tuple[requests.Response, BeautifulSoup, str]:
-        """执行登录表单及可选验证码提交流程，返回最终响应、解析树和 sess_id"""
-        try:
-            sess = self.session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
-        except requests.exceptions.SSLError as ssl_err:
-            # 当服务端漏发中间证书导致 TLS 校验失败时，尝试通过 AIA 自动补全中间证书并保持严格校验
-            parsed = urlparse(url)
-            host = parsed.hostname
-            port = parsed.port or 443
-            if host and self.session.verify is True:
-                logger.warning(
-                    f"⚠️ 检测到 {host}:{port} SSL 证书校验失败，尝试通过 AIA 自动补全缺失的中间证书..."
-                )
-                bundle_path = _get_aia_ca_bundle(host, port)
-                if bundle_path:
-                    # 应用到整个会话，后续登录、验证码、PIN、资料更新及续期请求均沿用该严格校验 CA bundle
-                    self.session.verify = bundle_path
-                    sess = self.session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
-                else:
-                    raise ssl_err
-            else:
-                raise ssl_err
+                            pin_trigger_utc: datetime) -> Tuple[requests.Response, BeautifulSoup, str, bool]:
+        """执行登录表单、可选验证码及邮件 PIN 验证流程。
+
+        Returns:
+            `(最终响应对象, BeautifulSoup 解析树, sess_id, 是否完成过 PIN 验证)`。
+            注意：本函数不直接保存 Cookie，由上层 `login()` 在确认登录成功后统一持久化。
+        """
+        sess = self._request("GET", url, headers=headers)
         sess.raise_for_status()
 
         sess_id_match = re.search(r'sess_id["\']?\s*[:=]\s*["\']?([a-zA-Z0-9]{30,100})["\']?', sess.text)
@@ -1016,7 +1220,7 @@ class EUserv:
 
         # 模拟浏览器加载静态资源
         logo_png_url = "https://support.euserv.com/pic/logo_small.png"
-        self.session.get(logo_png_url, headers=headers, timeout=REQUEST_TIMEOUT)
+        self._request("GET", logo_png_url, headers=headers)
 
         login_data = {
             'email': self.config.email,
@@ -1028,7 +1232,7 @@ class EUserv:
         }
 
         logger.debug("提交登录表单...")
-        response = self.session.post(url, headers=headers, data=login_data, timeout=REQUEST_TIMEOUT)
+        response = self._request("POST", url, headers=headers, data=login_data)
         response.raise_for_status()
 
         if 'Please check email address/customer ID and password' in response.text:
@@ -1043,13 +1247,16 @@ class EUserv:
             logger.info("⚠️ 需要验证码，正在识别...")
             max_captcha_retries = 10
             for captcha_attempt in range(max_captcha_retries):
-                if captcha_attempt > 0:
-                    logger.warning(f"验证码未通过，第 {captcha_attempt + 1}/{max_captcha_retries} 次重试...")
-                    time.sleep(3)
-
                 captcha_code = recognize_and_calculate(captcha_url, self.session)
                 if not captcha_code:
-                    raise RuntimeError("验证码识别返回空结果")
+                    # 无效 OCR 结果直接重新拉取新图片，避免向服务端提交垃圾答案消耗错误计数
+                    if captcha_attempt == max_captcha_retries - 1:
+                        raise RuntimeError("验证码连续识别失败次数过多")
+                    logger.warning(
+                        f"验证码识别结果无效（第 {captcha_attempt + 1}/{max_captcha_retries} 次），1.5 秒后重新拉取..."
+                    )
+                    time.sleep(1.5)
+                    continue
 
                 # 验证码通过后会立即触发服务端发送 PIN 邮件，更新触发时间戳
                 pin_trigger_utc = datetime.now(timezone.utc) - timedelta(seconds=5)
@@ -1058,7 +1265,7 @@ class EUserv:
                     'sess_id': sess_id,
                     'captcha_code': captcha_code
                 }
-                response = self.session.post(url, headers=headers, data=captcha_data, timeout=REQUEST_TIMEOUT)
+                response = self._request("POST", url, headers=headers, data=captcha_data)
                 response.raise_for_status()
 
                 if 'Please check email address/customer ID and password' in response.text:
@@ -1067,15 +1274,17 @@ class EUserv:
                     raise LoginFatalError("密码错误次数过多，账号或 IP 已被锁定，请稍后重试")
 
                 if 'captcha' in response.text.lower():
-                    logger.warning(f"❌ 验证码错误（第 {captcha_attempt + 1} 次）")
+                    logger.warning(f"❌ 验证码错误（第 {captcha_attempt + 1}/{max_captcha_retries} 次）")
                     if captcha_attempt == max_captcha_retries - 1:
                         raise RuntimeError("验证码连续错误次数过多")
+                    time.sleep(3)
                 else:
                     soup = BeautifulSoup(response.text, "lxml")
                     logger.info("✅ 验证码验证成功")
                     break
 
         # 处理邮件 PIN 验证
+        pin_verified = False
         if 'PIN that you receive via email' in response.text:
             c_id_input = soup.find("input", {"name": "c_id"})
             if not c_id_input or not c_id_input.get("value"):
@@ -1103,18 +1312,23 @@ class EUserv:
                 'subaction': 'login',
                 'c_id': self.c_id,
             }
-            response = self.session.post(url, headers=headers, data=login_confirm_data, timeout=REQUEST_TIMEOUT)
+            response = self._request("POST", url, headers=headers, data=login_confirm_data)
             response.raise_for_status()
 
-            # PIN 验证成功后保存信任设备 Cookie
-            self._save_cookies()
-            logger.info("🍪 PIN 验证完成，信任设备 Cookie 已保存，下次登录将跳过 PIN")
+            # 校验 PIN 提交结果：若仍停留在 PIN 验证提示页或提示 PIN 错误，立即报错且不保存 Cookie
+            if (
+                'PIN that you receive via email' in response.text
+                or ('pin' in response.text.lower() and 'wrong' in response.text.lower())
+            ):
+                raise RuntimeError("登录 PIN 验证失败")
+            pin_verified = True
 
-        return response, soup, sess_id
+        return response, soup, sess_id, pin_verified
 
     def login(self) -> bool:
-        """登录 EUserv（支持验证码、邮件 PIN 及信任设备 Cookie 持久化）"""
-        logger.info(f"正在登录账号: {self.config.email}")
+        """登录 EUserv（支持验证码、邮件 PIN 及登录成功后的信任设备 Cookie 持久化）"""
+        masked_email = _mask_email(self.config.email)
+        logger.info(f"正在登录账号: {masked_email}")
 
         headers = {
             'user-agent': USER_AGENT,
@@ -1125,14 +1339,18 @@ class EUserv:
 
         try:
             pin_trigger_utc = datetime.now(timezone.utc) - timedelta(seconds=5)
-            # 若尚无本地 Cookie，很可能需要收取登录 PIN，提前按收件箱加锁避免多账号共用同一邮箱时互相串码
+            # 若尚无有效持久化 Cookie，很可能需要收取登录 PIN，提前按收件箱加锁避免多账号共用同一邮箱时互相串码
             if not self._has_saved_cookie:
                 mailbox_lock = _get_mailbox_lock(self.config.imap_server, self.config.email_pin)
                 with mailbox_lock:
                     pin_trigger_utc = datetime.now(timezone.utc) - timedelta(seconds=5)
-                    response, _, sess_id = self._perform_login_flow(headers, url, captcha_url, pin_trigger_utc)
+                    response, _, sess_id, pin_verified = self._perform_login_flow(
+                        headers, url, captcha_url, pin_trigger_utc
+                    )
             else:
-                response, _, sess_id = self._perform_login_flow(headers, url, captcha_url, pin_trigger_utc)
+                response, _, sess_id, pin_verified = self._perform_login_flow(
+                    headers, url, captcha_url, pin_trigger_utc
+                )
 
             success_checks = [
                 'Hello' in response.text,
@@ -1141,15 +1359,19 @@ class EUserv:
             ]
 
             if any(success_checks):
-                logger.info(f"✅ 账号 {self.config.email} 登录成功")
+                logger.info(f"✅ 账号 {masked_email} 登录成功")
                 self.sess_id = sess_id
+                # 仅在确认登录成功后才持久化信任设备 Cookie，避免把失效 Cookie 写入缓存
+                if pin_verified:
+                    self._save_cookies()
+                    logger.info("🍪 PIN 验证并登录成功，信任设备 Cookie 已保存，下次登录将跳过 PIN")
                 return True
 
-            logger.error(f"❌ 账号 {self.config.email} 登录失败（未检测到登录成功标识）")
+            logger.error(f"❌ 账号 {masked_email} 登录失败（未检测到登录成功标识）")
             return False
 
         except LoginFatalError as e:
-            logger.error(f"❌ 账号 {self.config.email} 登录终止: {e}")
+            logger.error(f"❌ 账号 {masked_email} 登录终止: {e}")
             raise
         except Exception as e:
             logger.error(f"❌ 登录过程出现异常: {e}", exc_info=True)
@@ -1178,7 +1400,7 @@ class EUserv:
                 'referer': f'https://support.euserv.com/index.iphp?sess_id={self.sess_id}&subaction=show_kwk_main'
             }
 
-            response = self.session.get(url=url, headers=headers, timeout=REQUEST_TIMEOUT)
+            response = self._request("GET", url, headers=headers)
             response.raise_for_status()
 
             soup = BeautifulSoup(response.text, 'lxml')
@@ -1247,11 +1469,11 @@ class EUserv:
                     up_info_data[cb_name] = cb_val
 
             logger.info("提交保存用户信息...")
-            response = self.session.post(
-                url='https://support.euserv.com/index.iphp',
+            response = self._request(
+                "POST",
+                'https://support.euserv.com/index.iphp',
                 headers=headers,
                 data=up_info_data,
-                timeout=REQUEST_TIMEOUT,
             )
             response.raise_for_status()
 
@@ -1267,8 +1489,9 @@ class EUserv:
             return False
 
     def get_servers(self) -> Optional[Dict[str, Tuple[bool, str]]]:
-        """获取服务器列表。请求或解析异常时返回 None，正常无机器时返回空字典 {}"""
-        logger.info(f"正在获取账号 {self.config.email} 的服务器列表...")
+        """获取服务器列表。会话失效、请求或解析异常时返回 None，确认登录态有效且无机器时返回空字典 {}。"""
+        masked_email = _mask_email(self.config.email)
+        logger.info(f"正在获取账号 {masked_email} 的服务器列表...")
 
         if not self.sess_id:
             logger.error("❌ 未登录，无法获取服务器列表")
@@ -1278,16 +1501,28 @@ class EUserv:
         headers = {'user-agent': USER_AGENT, 'origin': 'https://www.euserv.com'}
 
         try:
-            detail_response = self.session.get(url=url, headers=headers, timeout=REQUEST_TIMEOUT)
+            detail_response = self._request("GET", url, headers=headers)
             detail_response.raise_for_status()
 
             soup = BeautifulSoup(detail_response.text, 'lxml')
+            all_tabs = soup.select('[id^="kc2_order_customer_orders_tab_content_"]')
+
+            # 兜底检测登录态/页面结构：若未找到订单 tab 且退回登录页或缺少 logout 标识，视为异常而非“无服务器”
+            if not all_tabs:
+                is_login_page = (
+                    'subaction" value="login"' in detail_response.text
+                    or soup.find("input", {"name": "password"}) is not None
+                    or 'logout' not in detail_response.text.lower()
+                )
+                if is_login_page:
+                    logger.error(f"❌ 账号 {masked_email} 会话已失效或页面结构异常，无法解析服务器列表")
+                    return None
+
             servers: Dict[str, Tuple[bool, str]] = {}
 
             # 使用德国柏林当前日期与 EUserv 续期开放日期对比，避免跨时区凌晨提前误判
             berlin_today = get_berlin_now().date()
 
-            all_tabs = soup.select('[id^="kc2_order_customer_orders_tab_content_"]')
             for tab in all_tabs:
                 for tr in tab.select('.kc2_order_table.kc2_content_table tr'):
                     server_id_cells = tr.select('.td-z1-sp1-kc')
@@ -1304,7 +1539,7 @@ class EUserv:
                         action_text = action_cells[-1].get_text(strip=True)
                     logger.debug(f"续期信息: {action_text}")
 
-                    can_renew = True
+                    can_renew = False
                     can_renew_date = ""
 
                     if "Contract extension possible from" in action_text:
@@ -1314,11 +1549,19 @@ class EUserv:
                             can_renew = berlin_today >= datetime.strptime(can_renew_date, "%Y-%m-%d").date()
                         else:
                             can_renew = False
+                    else:
+                        # 仅在存在明确的 Extend 按钮或续期动作文案时判定为可续期，避免未知状态盲目发起续期
+                        has_extend_btn = tr.select_one('input[value*="Extend"]') is not None
+                        if has_extend_btn or 'extend' in action_text.lower() or not action_text:
+                            can_renew = True
+                        else:
+                            can_renew = False
+                            logger.warning(f"⚠️ 订单 {server_id_cells[0].get_text(strip=True)} 状态非标准可续期文案: {action_text}")
 
                     server_id_text = server_id_cells[0].get_text(strip=True)
                     servers[server_id_text] = (can_renew, can_renew_date)
 
-            logger.info(f"✅ 账号 {self.config.email} 找到 {len(servers)} 台服务器（柏林当前日期: {berlin_today}）")
+            logger.info(f"✅ 账号 {masked_email} 找到 {len(servers)} 台服务器（柏林当前日期: {berlin_today}）")
             return servers
 
         except Exception as e:
@@ -1348,7 +1591,7 @@ class EUserv:
                 'show_contract_extension': '1',
                 'choose_order_subaction': 'show_contract_details'
             }
-            resp1 = self.session.post(url, headers=headers, data=data, timeout=REQUEST_TIMEOUT)
+            resp1 = self._request("POST", url, headers=headers, data=data)
             resp1.raise_for_status()
 
             # 步骤2 & 步骤3: 对收件箱加锁后触发并读取 PIN，避免多账号/多机器并发串码
@@ -1362,7 +1605,7 @@ class EUserv:
                     'prefix': 'kc2_customer_contract_details_extend_contract_',
                     'type': '1'
                 }
-                resp2 = self.session.post(url, headers=headers, data=data, timeout=REQUEST_TIMEOUT)
+                resp2 = self._request("POST", url, headers=headers, data=data)
                 resp2.raise_for_status()
 
                 logger.info("⏳ 等待续期 PIN 邮件送达...（5 秒后开始轮询）")
@@ -1390,7 +1633,7 @@ class EUserv:
                 'type': '1',
                 'ident': 'kc2_customer_contract_details_extend_contract_' + order_id
             }
-            resp3 = self.session.post(url, headers=headers, data=data, timeout=REQUEST_TIMEOUT)
+            resp3 = self._request("POST", url, headers=headers, data=data)
             resp3.raise_for_status()
 
             result = json.loads(resp3.text)
@@ -1411,7 +1654,7 @@ class EUserv:
                 'subaction': 'kc2_customer_contract_details_get_extend_contract_confirmation_dialog',
                 'token': token
             }
-            resp4 = self.session.post(url, headers=headers, data=data, timeout=REQUEST_TIMEOUT)
+            resp4 = self._request("POST", url, headers=headers, data=data)
             resp4.raise_for_status()
 
             # 步骤5: 提交续期请求
@@ -1422,23 +1665,42 @@ class EUserv:
                 'subaction': 'kc2_customer_contract_details_extend_contract_term',
                 'token': token
             }
-            resp5 = self.session.post(url, headers=headers, data=data, timeout=REQUEST_TIMEOUT)
+            resp5 = self._request("POST", url, headers=headers, data=data)
             resp5.raise_for_status()
 
-            # 步骤6: 验证续期结果
+            # 检查步骤 5 响应体（若返回 JSON 且包含失败状态或 error 字段则直接判定失败）
+            try:
+                resp5_json = json.loads(resp5.text)
+                if isinstance(resp5_json, dict) and (
+                    resp5_json.get('rs') not in (None, 'success') or resp5_json.get('error')
+                ):
+                    logger.error(
+                        f"❌ 服务器 {order_id} 续期提交返回业务错误: {resp5_json.get('error') or resp5_json.get('rs')}"
+                    )
+                    return False
+            except (ValueError, TypeError):
+                # 非 JSON 响应继续进入步骤 6 复查最终状态
+                pass
+
+            # 步骤6: 验证续期结果（复查失败时重试 1 次，仍无法确认则视为失败以避免误报成功）
             logger.debug("步骤6: 等待 10 秒后复查续期结果...")
             time.sleep(10)
             servers_after = self.get_servers()
-            if servers_after is not None and order_id in servers_after:
-                can_renew_after, new_date = servers_after[order_id]
-                if not can_renew_after:
-                    logger.info(f"✅ 服务器 {order_id} 续期验证通过（新可续期日期: {new_date}）")
-                    return True
-                logger.warning(f"⚠️ 服务器 {order_id} 续期后状态未变化，可能续期未生效（可续期日期: {new_date}）")
+            if servers_after is None:
+                logger.warning(f"⚠️ 服务器 {order_id} 第一次复查列表失败，5 秒后重试一次...")
+                time.sleep(5)
+                servers_after = self.get_servers()
+
+            if servers_after is None or order_id not in servers_after:
+                logger.error(f"❌ 服务器 {order_id} 续期后无法重新核验订单状态，按失败处理待人工确认")
                 return False
 
-            logger.warning(f"⚠️ 服务器 {order_id} 续期后无法重新核验列表，但续期请求未报错，视为成功")
-            return True
+            can_renew_after, new_date = servers_after[order_id]
+            if not can_renew_after:
+                logger.info(f"✅ 服务器 {order_id} 续期验证通过（新可续期日期: {new_date}）")
+                return True
+            logger.warning(f"⚠️ 服务器 {order_id} 续期后状态未变化，可能续期未生效（可续期日期: {new_date}）")
+            return False
 
         except json.JSONDecodeError as e:
             logger.error(f"❌ JSON 解析失败: {e}", exc_info=True)
@@ -1449,33 +1711,45 @@ class EUserv:
 
 
 def send_bark(title: str, content: str, config: GlobalConfig) -> None:
-    """发送 Bark 推送通知"""
+    """发送 Bark 推送通知（网络异常或 HTTP 5xx 时最多重试 2 次）。"""
     if not config.bark_url:
         logger.debug("未配置 Bark URL，跳过 Bark 通知")
         return
 
-    try:
-        post_url = config.bark_url.rstrip('/')
-        data = {
-            "title": title,
-            "body": content,
-            "sound": "telegraph",
-            "group": "EUserv",
-            "icon": "https://www.euserv.com/favicon.ico"
-        }
+    post_url = config.bark_url.rstrip('/')
+    data = {
+        "title": title,
+        "body": content,
+        "sound": "telegraph",
+        "group": "EUserv",
+        "icon": "https://www.euserv.com/favicon.ico"
+    }
 
-        response = requests.post(post_url, json=data, timeout=20)
-        if response.status_code == 200:
-            result = response.json()
-            if result.get('code') == 200:
-                logger.info("✅ Bark 推送发送成功")
-            else:
-                logger.error(f"❌ Bark 推送失败: {result.get('message', '未知错误')}")
-        else:
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.post(post_url, json=data, timeout=20)
+            if response.status_code == 200:
+                result = response.json()
+                if result.get('code') == 200:
+                    logger.info("✅ Bark 推送发送成功")
+                else:
+                    logger.error(f"❌ Bark 推送失败: {result.get('message', '未知错误')}")
+                return
+            if response.status_code >= 500 and attempt < max_attempts:
+                logger.warning(
+                    f"⚠️ Bark 推送返回 HTTP {response.status_code}（第 {attempt}/{max_attempts} 次），2 秒后重试..."
+                )
+                time.sleep(2)
+                continue
             logger.error(f"❌ Bark 推送失败: HTTP {response.status_code} - {response.text[:200]}")
-
-    except Exception as e:
-        logger.error(f"❌ Bark 推送异常: {e}", exc_info=True)
+            return
+        except Exception as e:
+            if attempt < max_attempts:
+                logger.warning(f"⚠️ Bark 推送异常（第 {attempt}/{max_attempts} 次）: {e}，2 秒后重试...")
+                time.sleep(2)
+            else:
+                logger.error(f"❌ Bark 推送异常（已重试 {max_attempts} 次）: {e}", exc_info=True)
 
 
 def _split_message_chunks(message: str, max_len: int = TELEGRAM_MAX_LENGTH) -> List[str]:
@@ -1503,13 +1777,14 @@ def _split_message_chunks(message: str, max_len: int = TELEGRAM_MAX_LENGTH) -> L
 
 
 def send_telegram(message: str, config: GlobalConfig) -> None:
-    """发送 Telegram 通知（支持超长消息自动分段发送）"""
+    """发送 Telegram 通知（支持超长消息自动分段，并在网络异常或 HTTP 5xx 时最多重试 2 次）。"""
     if not config.telegram_bot_token or not config.telegram_chat_id:
         logger.debug("未配置 Telegram，跳过 Telegram 通知")
         return
 
     url = f"https://api.telegram.org/bot{config.telegram_bot_token}/sendMessage"
     chunks = _split_message_chunks(message)
+    max_attempts = 3
 
     for idx, chunk in enumerate(chunks, start=1):
         data = {
@@ -1517,15 +1792,27 @@ def send_telegram(message: str, config: GlobalConfig) -> None:
             "text": chunk,
             "parse_mode": "HTML"
         }
-        try:
-            response = requests.post(url, json=data, timeout=15)
-            if response.status_code == 200:
-                suffix = f" ({idx}/{len(chunks)})" if len(chunks) > 1 else ""
-                logger.info(f"✅ Telegram 通知发送成功{suffix}")
-            else:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = requests.post(url, json=data, timeout=15)
+                if response.status_code == 200:
+                    suffix = f" ({idx}/{len(chunks)})" if len(chunks) > 1 else ""
+                    logger.info(f"✅ Telegram 通知发送成功{suffix}")
+                    break
+                if response.status_code >= 500 and attempt < max_attempts:
+                    logger.warning(
+                        f"⚠️ Telegram 通知返回 HTTP {response.status_code}（第 {attempt}/{max_attempts} 次），2 秒后重试..."
+                    )
+                    time.sleep(2)
+                    continue
                 logger.error(f"❌ Telegram 通知失败: HTTP {response.status_code} - {response.text[:200]}")
-        except Exception as e:
-            logger.error(f"❌ Telegram 通知异常: {e}", exc_info=True)
+                break
+            except Exception as e:
+                if attempt < max_attempts:
+                    logger.warning(f"⚠️ Telegram 通知异常（第 {attempt}/{max_attempts} 次）: {e}，2 秒后重试...")
+                    time.sleep(2)
+                else:
+                    logger.error(f"❌ Telegram 通知异常（已重试 {max_attempts} 次）: {e}", exc_info=True)
 
 
 def send_notification(title: str, message: str, config: GlobalConfig) -> None:
@@ -1548,8 +1835,10 @@ def process_account(account_config: AccountConfig, global_config: GlobalConfig) 
     }
 
     euserv: Optional[EUserv] = None
+    masked_email = _mask_email(account_config.email)
     try:
-        # 登录重试：每次失败重建全新的 EUserv(Session) 实例，避免脏会话干扰；遇到密码错误或锁定立即停止重试
+        # 登录重试：每次失败重建全新的 EUserv(Session) 实例并使用指数退避（5s -> 10s -> 20s -> 30s）；
+        # 遇到密码错误或账号锁定等致命错误立即熔断停止重试。
         login_success = False
         last_login_error = "登录失败"
 
@@ -1557,8 +1846,12 @@ def process_account(account_config: AccountConfig, global_config: GlobalConfig) 
             if euserv is not None:
                 euserv.close()
             if attempt > 0:
-                logger.info(f"账号 {account_config.email} 第 {attempt + 1}/{global_config.max_login_retries} 次登录尝试...")
-                time.sleep(5)
+                delay = min(5 * (2 ** (attempt - 1)), 30)
+                logger.info(
+                    f"账号 {masked_email} 第 {attempt + 1}/{global_config.max_login_retries} 次登录尝试"
+                    f"（等待 {delay} 秒）..."
+                )
+                time.sleep(delay)
 
             euserv = EUserv(account_config)
             try:
@@ -1576,7 +1869,7 @@ def process_account(account_config: AccountConfig, global_config: GlobalConfig) 
 
         # 更新用户信息（不影响续期主流程）
         if not euserv.update_info():
-            logger.warning(f"⚠️ 账号 {account_config.email} 更新用户信息失败，续期流程继续")
+            logger.warning(f"⚠️ 账号 {masked_email} 更新用户信息失败，续期流程继续")
 
         # 获取服务器列表（区分接口异常 None 与无机器 {}）
         servers = euserv.get_servers()
@@ -1617,7 +1910,7 @@ def process_account(account_config: AccountConfig, global_config: GlobalConfig) 
         result['success'] = True
 
     except Exception as e:
-        logger.error(f"处理账号 {account_config.email} 时发生异常: {e}", exc_info=True)
+        logger.error(f"处理账号 {masked_email} 时发生异常: {e}", exc_info=True)
         result['error'] = str(e)
         result['error_type'] = 'exception'
     finally:
@@ -1634,7 +1927,7 @@ def main() -> None:
 
     logger.info("=" * 60)
     logger.info("EUserv 多账号自动续期脚本（多线程版本）")
-    logger.info(f"本地时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info(f"北京时间: {get_beijing_now().strftime('%Y-%m-%d %H:%M:%S (UTC+8)')}")
     logger.info(f"柏林时间: {get_berlin_now().strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info(f"有效账号数: {len(accounts)}")
     logger.info(f"最大并发线程: {global_config.max_workers}")
@@ -1657,7 +1950,7 @@ def main() -> None:
             try:
                 all_results.append(future.result())
             except Exception as e:
-                logger.error(f"处理账号 {account.email} 时发生未预期的异常: {e}", exc_info=True)
+                logger.error(f"处理账号 {_mask_email(account.email)} 时发生未预期的异常: {e}", exc_info=True)
                 all_results.append({
                     'email': account.email,
                     'success': False,
@@ -1671,12 +1964,12 @@ def main() -> None:
     logger.info("=" * 60)
 
     notify_parts: List[str] = []
-    time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    time_str = get_beijing_now().strftime('%Y-%m-%d %H:%M:%S (UTC+8)')
 
     for result in all_results:
         email = result['email']
         safe_email = html.escape(str(email))
-        logger.info(f"\n账号: {email}")
+        logger.info(f"\n账号: {_mask_email(email)}")
 
         if not result['success']:
             error_type = result.get('error_type', 'exception')
