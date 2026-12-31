@@ -1044,6 +1044,145 @@ def get_euserv_pin(email: str, email_password: str, imap_server: str,
     return None
 
 
+def get_euserv_extension_confirmation(
+    email: str,
+    email_password: str,
+    imap_server: str,
+    order_id: str,
+    since_utc: datetime,
+    max_retries: int = 5,
+    retry_interval: int = 5,
+) -> Tuple[bool, str]:
+    """从邮箱轮询 EUserv 续期成功确认邮件（只读查询，不修改邮件已读状态）。
+
+    EUserv 在续期请求提交后通常会立即向客户邮箱发送主题包含订单号的确认邮件
+    （例如英文 `Extension of your contract 467184`，正文含 `extended until 2027-02-10.`；
+    同时兼容德语确认邮件）。该函数优先在给定时间起点 `since_utc` 之后匹配该订单的
+    确认邮件，并尝试提取续期后的合同到期日期。
+
+    说明：
+        - 查询使用 `mark_seen=False`，不会将用户收件箱中的未读邮件标记为已读。
+        - 本函数不占用 `_get_mailbox_lock`，避免在等待确认邮件期间阻塞其他并发账号收取 PIN。
+
+    Args:
+        email: 接收 EUserv 通知的邮箱地址。
+        email_password: 邮箱密码或应用专用密码。
+        imap_server: IMAP 服务器地址。
+        order_id: 待确认续期结果的服务器订单号（如 `'467184'`）。
+        since_utc: 续期提交前记录的 UTC 时间起点，用于过滤历史确认邮件。
+        max_retries: 最大轮询次数（默认 5 次）。
+        retry_interval: 两次轮询之间的等待秒数（默认 5 秒）。
+
+    Returns:
+        `(是否确认收到续期成功邮件, 提取到的新到期日期字符串)`；
+        若未在规定时间内匹配到邮件或参数缺失/查询失败，则返回 `(False, "")`。
+    """
+    order_id_str = str(order_id or "").strip()
+    # 边界检查：任一关键参数缺失时直接跳过邮件核验，交由上层回退至面板核验
+    if not email or not email_password or not imap_server or not order_id_str:
+        logger.debug("邮箱配置或订单号缺失，跳过续期确认邮件核验")
+        return False, ""
+
+    # 统一将时间起点归一化为带 UTC 时区的 datetime，避免 naive/aware 比较报错
+    cutoff_utc = (
+        since_utc.astimezone(timezone.utc)
+        if since_utc.tzinfo is not None
+        else since_utc.replace(tzinfo=timezone.utc)
+    )
+    masked_email = _mask_email(email)
+
+    for attempt in range(1, max_retries + 1):
+        if attempt > 1:
+            logger.info(
+                f"续期确认邮件尚未到达，{retry_interval} 秒后第 {attempt}/{max_retries} 次重试..."
+            )
+            time.sleep(retry_interval)
+
+        try:
+            logger.info(
+                f"正在从邮箱 {masked_email} 查询订单 {order_id_str} 的续期确认邮件"
+                f"（第 {attempt}/{max_retries} 次）..."
+            )
+            with MailBox(imap_server, timeout=IMAP_TIMEOUT).login(email, email_password) as mailbox:
+                # 仅检索发自 EUserv 且主题包含订单号的最新 5 封邮件，并显式保持未读状态
+                criteria = AND(from_='no-reply@euserv.com', subject=order_id_str)
+                for msg in mailbox.fetch(criteria, limit=5, reverse=True, mark_seen=False):
+                    logger.debug(
+                        f"检查候选确认邮件 UID={msg.uid}, 主题={msg.subject}, 收件时间={msg.date_str}"
+                    )
+
+                    # 时效性校验：缺失收件时间或早于本次续期提交起点的邮件一律保守跳过
+                    msg_date = msg.date
+                    if not msg_date:
+                        logger.debug(f"候选邮件 UID={msg.uid} 缺少收件时间，跳过")
+                        continue
+
+                    msg_date_utc = (
+                        msg_date.astimezone(timezone.utc)
+                        if msg_date.tzinfo is not None
+                        else msg_date.replace(tzinfo=timezone.utc)
+                    )
+                    if msg_date_utc < cutoff_utc:
+                        logger.debug(
+                            f"候选邮件 UID={msg.uid} 时间 {msg_date_utc} 早于阈值 {cutoff_utc}，跳过旧邮件"
+                        )
+                        continue
+
+                    # 提取主题与正文纯文本（若为纯 HTML 邮件则回退使用 BeautifulSoup 解析）
+                    subject_text = msg.subject or ""
+                    body_text = msg.text or ""
+                    if not body_text.strip() and msg.html:
+                        body_text = BeautifulSoup(msg.html, "lxml").get_text("\n")
+
+                    # 双重语义校验：必须同时包含目标订单号和续期确认关键词，排除 PIN 或其他通知邮件
+                    has_order_id = (order_id_str in subject_text) or (order_id_str in body_text)
+                    combined_lower = f"{subject_text}\n{body_text}".lower()
+                    is_extension_notice = (
+                        "extension of your contract" in combined_lower
+                        or "has been extended until" in combined_lower
+                        or "verlängerung" in combined_lower
+                        or "verlängert bis" in combined_lower
+                    )
+                    if not (has_order_id and is_extension_notice):
+                        logger.debug(
+                            f"候选邮件 UID={msg.uid} 未同时匹配订单号与续期语义，跳过"
+                        )
+                        continue
+
+                    # 提取新合同到期日期（优先英文格式，未命中时使用德语格式兜底）
+                    extended_until = ""
+                    date_match = re.search(
+                        r'extended\s+until\s+(\d{4}-\d{2}-\d{2})',
+                        body_text,
+                        re.IGNORECASE,
+                    )
+                    if not date_match:
+                        date_match = re.search(
+                            r'verlängert\s+bis\s+(?:zum\s+)?(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})',
+                            body_text,
+                            re.IGNORECASE,
+                        )
+                    if date_match:
+                        extended_until = date_match.group(1)
+
+                    if extended_until:
+                        logger.info(
+                            f"✅ 找到订单 {order_id_str} 的续期确认邮件（合同延期至: {extended_until}）"
+                        )
+                    else:
+                        logger.info(f"✅ 找到订单 {order_id_str} 的续期确认邮件")
+                    return True, extended_until
+
+        except Exception as e:
+            # 单轮 IMAP 网络波动或认证临时失败不中断重试，最终仍可回退至面板核验
+            logger.warning(f"第 {attempt}/{max_retries} 次查询续期确认邮件时出错: {e}")
+
+    logger.warning(
+        f"⚠️ 在 {max_retries} 次轮询内未收到订单 {order_id_str} 的 EUserv 续期确认邮件"
+    )
+    return False, ""
+
+
 class EUserv:
     """EUserv 操作类"""
 
@@ -1497,7 +1636,10 @@ class EUserv:
             logger.error("❌ 未登录，无法获取服务器列表")
             return None
 
-        url = f"https://support.euserv.com/index.iphp?sess_id={self.sess_id}"
+        # 显式携带 action=showorders 以稳定切回订单总览页：
+        # 执行 choose_order（进入合同详情页）或 show_customerdata 后，服务端会保持当前视图上下文，
+        # 仅请求裸 URL index.iphp?sess_id=... 不会渲染订单表格，但无需重新登录即可直接切回。
+        url = f"https://support.euserv.com/index.iphp?sess_id={self.sess_id}&action=showorders"
         headers = {'user-agent': USER_AGENT, 'origin': 'https://www.euserv.com'}
 
         try:
@@ -1507,15 +1649,27 @@ class EUserv:
             soup = BeautifulSoup(detail_response.text, 'lxml')
             all_tabs = soup.select('[id^="kc2_order_customer_orders_tab_content_"]')
 
-            # 兜底检测登录态/页面结构：若未找到订单 tab 且退回登录页或缺少 logout 标识，视为异常而非“无服务器”
+            # 兜底检测登录态/页面结构：仅在缺失登出标识或存在明确登录表单时视为异常。
+            # 注意：已登录的某些子页面内也会包含 input[name="password"]，不可单独据此判定会话失效。
             if not all_tabs:
-                is_login_page = (
-                    'subaction" value="login"' in detail_response.text
-                    or soup.find("input", {"name": "password"}) is not None
-                    or 'logout' not in detail_response.text.lower()
+                has_logout_link = (
+                    'action=logout' in detail_response.text
+                    or 'logout' in detail_response.text.lower()
                 )
-                if is_login_page:
-                    logger.error(f"❌ 账号 {masked_email} 会话已失效或页面结构异常，无法解析服务器列表")
+                has_login_form = (
+                    'subaction" value="login"' in detail_response.text
+                    or (
+                        soup.find("input", {"name": "email"}) is not None
+                        and soup.find("input", {"name": "password"}) is not None
+                    )
+                )
+                if not has_logout_link or has_login_form:
+                    page_title = soup.title.get_text(strip=True) if soup.title else ""
+                    logger.error(
+                        f"❌ 账号 {masked_email} 会话已失效或页面结构异常，无法解析服务器列表 "
+                        f"(HTTP={detail_response.status_code}, title={page_title!r}, "
+                        f"has_logout={has_logout_link}, has_login_form={has_login_form})"
+                    )
                     return None
 
             servers: Dict[str, Tuple[bool, str]] = {}
@@ -1657,8 +1811,9 @@ class EUserv:
             resp4 = self._request("POST", url, headers=headers, data=data)
             resp4.raise_for_status()
 
-            # 步骤5: 提交续期请求
+            # 步骤5: 提交续期请求（提交前记录 UTC 时间起点并预留 5 秒时钟偏移余量，用于过滤历史确认邮件）
             logger.debug("步骤5: 提交续期请求...")
+            extend_submit_utc = datetime.now(timezone.utc) - timedelta(seconds=5)
             data = {
                 'sess_id': self.sess_id,
                 'ord_id': order_id,
@@ -1671,20 +1826,48 @@ class EUserv:
             # 检查步骤 5 响应体（若返回 JSON 且包含失败状态或 error 字段则直接判定失败）
             try:
                 resp5_json = json.loads(resp5.text)
-                if isinstance(resp5_json, dict) and (
-                    resp5_json.get('rs') not in (None, 'success') or resp5_json.get('error')
-                ):
-                    logger.error(
-                        f"❌ 服务器 {order_id} 续期提交返回业务错误: {resp5_json.get('error') or resp5_json.get('rs')}"
-                    )
-                    return False
+                if isinstance(resp5_json, dict):
+                    if resp5_json.get('rs') not in (None, 'success') or resp5_json.get('error'):
+                        logger.error(
+                            f"❌ 服务器 {order_id} 续期提交返回业务错误: {resp5_json.get('error') or resp5_json.get('rs')}"
+                        )
+                        return False
+                    if resp5_json.get('rs') == 'success':
+                        logger.info(f"📨 服务器 {order_id} 续期提交接口返回成功 (rs=success)")
             except (ValueError, TypeError):
-                # 非 JSON 响应继续进入步骤 6 复查最终状态
-                pass
+                # 非 JSON 响应记录摘要便于排障，并继续进入步骤 6 执行双重核验
+                logger.debug(
+                    f"服务器 {order_id} 续期提交返回非 JSON 响应摘要: {resp5.text[:200]!r}"
+                )
 
-            # 步骤6: 验证续期结果（复查失败时重试 1 次，仍无法确认则视为失败以避免误报成功）
-            logger.debug("步骤6: 等待 10 秒后复查续期结果...")
-            time.sleep(10)
+            # 步骤6: 双阶段核验续期结果
+            # 阶段 6A：优先轮询 EUserv 发送的续期成功确认邮件（更直接反映合同已在后端延期）
+            logger.info(
+                f"⏳ 等待服务器 {order_id} 续期确认邮件送达...（5 秒后开始轮询，最多约 25 秒）"
+            )
+            time.sleep(5)
+            confirmed, extended_until = get_euserv_extension_confirmation(
+                self.config.email_pin,
+                self.config.email_password,
+                self.config.imap_server,
+                order_id,
+                since_utc=extend_submit_utc,
+                max_retries=5,
+                retry_interval=5,
+            )
+            if confirmed:
+                if extended_until:
+                    logger.info(
+                        f"✅ 服务器 {order_id} 已收到续期确认邮件（合同延期至: {extended_until}），续期验证通过"
+                    )
+                else:
+                    logger.info(f"✅ 服务器 {order_id} 已收到续期确认邮件，续期验证通过")
+                return True
+
+            # 阶段 6B：在时间窗口内未收到确认邮件时，回退至面板 &action=showorders 订单列表核验
+            logger.warning(
+                f"⚠️ 服务器 {order_id} 在设定时间窗口内未收到续期确认邮件，回退至面板订单列表核验..."
+            )
             servers_after = self.get_servers()
             if servers_after is None:
                 logger.warning(f"⚠️ 服务器 {order_id} 第一次复查列表失败，5 秒后重试一次...")
