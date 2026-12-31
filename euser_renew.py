@@ -38,10 +38,97 @@ import requests.cookies
 from bs4 import BeautifulSoup
 from imap_tools import MailBox, AND
 
-from dotenv import load_dotenv
+def _parse_env_file(env_path: str) -> Dict[str, str]:
+    """逐行安全解析 `.env` / `config.env` 文件（纯标准库实现，与 `install.sh` 严格对称）。
 
-if os.path.exists('dev.env'):
-    load_dotenv('dev.env')
+    相比 `python-dotenv` 的正则解析器，本函数逐字符处理双引号转义（`\\\\` 与 `\\"`），
+    可彻底规避末尾反斜杠 `\\\\"` 遇到后续引号行时的跨行解析异常，且不做 `$VAR` 插值。
+
+    兼容格式：
+        - 双引号值 `KEY="...\\\\...\\"... "`：去除首尾双引号并反转义 `\\\\`、`\\"`，保留字面 `\\n`、`$`、`#` 及首尾空格；
+        - 单引号值 `KEY='...'`：去除首尾单引号，内容原样保留；
+        - 裸值 `KEY=value`（兼容旧版配置）：仅去除首尾空白，不截断密码中的 `#`；
+        - 可选 `export ` 前缀、空行、以 `#` 开头的注释行及 Windows UTF-8 BOM。
+
+    Args:
+        env_path: 环境变量配置文件路径。
+
+    Returns:
+        解析出的 `{变量名: 变量值}` 字典。
+    """
+    parsed: Dict[str, str] = {}
+    with open(env_path, "r", encoding="utf-8-sig") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            stripped = line.strip()
+            # 跳过空行与整行注释
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            # 兼容 shell 风格的 export KEY=VALUE
+            if stripped.startswith("export ") and "=" in stripped[7:]:
+                line = stripped[7:]
+
+            if "=" not in line:
+                continue
+
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            if not key:
+                continue
+
+            trimmed = raw_val.strip()
+            if len(trimmed) >= 2 and trimmed[0] == '"' and trimmed[-1] == '"':
+                # 双引号值：逐字符扫描反转义 \\ 与 \"，防止 \\" 顺序错乱
+                inner = trimmed[1:-1]
+                out_chars: List[str] = []
+                i = 0
+                n = len(inner)
+                while i < n:
+                    ch = inner[i]
+                    if ch == "\\" and i + 1 < n and inner[i + 1] in ("\\", '"'):
+                        out_chars.append(inner[i + 1])
+                        i += 2
+                        continue
+                    out_chars.append(ch)
+                    i += 1
+                value = "".join(out_chars)
+            elif len(trimmed) >= 2 and trimmed[0] == "'" and trimmed[-1] == "'":
+                # 单引号值：原样取引号内文本
+                value = trimmed[1:-1]
+            else:
+                # 裸值：保留原样（避免误截断密码中的 #）
+                value = trimmed
+
+            parsed[key] = value
+    return parsed
+
+
+def _load_local_env() -> None:
+    """按优先级加载本地环境变量配置文件（不覆盖已有进程环境变量，且禁用 $VAR 插值）。
+
+    加载优先级：
+        1. 若环境变量 `EUSERV_ENV_FILE` 非空且指向的文件存在，则加载该文件；
+        2. 否则若当前工作目录存在 `dev.env`，则加载 `dev.env`（用于本地调试）；
+        3. 否则若当前工作目录存在 `config.env`，则加载 `config.env`（用于 VPS 部署）。
+
+    使用 `os.environ.setdefault` 可确保 GitHub Actions Secrets 或外部显式注入的环境变量
+    始终优先；配合 `_parse_env_file` 可防止密码中的 `\\`、`"`、`'`、`$`、`#` 与空格被误解析。
+    """
+    explicit_env_file = os.getenv("EUSERV_ENV_FILE", "").strip()
+    if explicit_env_file and os.path.isfile(explicit_env_file):
+        for k, v in _parse_env_file(explicit_env_file).items():
+            os.environ.setdefault(k, v)
+        return
+
+    for candidate in ("dev.env", "config.env"):
+        if os.path.isfile(candidate):
+            for k, v in _parse_env_file(candidate).items():
+                os.environ.setdefault(k, v)
+            return
+
+
+_load_local_env()
 
 # 配置日志
 logging.basicConfig(

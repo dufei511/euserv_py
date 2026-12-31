@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# EUserv 自动续期一键部署与管理脚本 V2.3
-# 支持 Docker 和本地 Python 两种运行模式，可自由切换
+# EUserv 自动续期一键部署与管理脚本 V2.4
+# 支持 Docker 和本地 Python（独立 .venv）两种运行模式，可自由切换
 # 支持任意数量多账号配置（与 euser_renew.py 环境变量完全兼容）
 # 安装与日常管理（dj 命令）共用同一套核心逻辑，避免双份代码分叉
 
@@ -21,6 +21,8 @@ MANAGE_SCRIPT="${INSTALL_DIR}/manage.sh"
 COMMAND_LINK="/usr/local/bin/dj"
 MODE_FILE="${INSTALL_DIR}/.run_mode"
 PYTHON_BIN_FILE="${INSTALL_DIR}/.python_bin"
+VENV_DIR="${INSTALL_DIR}/.venv"
+VENV_PYTHON="${VENV_DIR}/bin/python"
 GITHUB_REPO="https://raw.githubusercontent.com/dufei511/euserv_py/main"
 
 PYTHON_TARGET="3.12"
@@ -46,7 +48,13 @@ set_run_mode() {
     echo "$1" > "${MODE_FILE}"
 }
 
+# 获取运行脚本使用的 Python 解释器路径：
+# 优先使用项目独立虚拟环境 .venv/bin/python；兼容旧版未迁移时回退到记录的系统 Python。
 get_python_path() {
+    if [[ -x "${VENV_PYTHON}" ]]; then
+        echo "${VENV_PYTHON}"
+        return
+    fi
     if [[ -f "${PYTHON_BIN_FILE}" ]]; then
         local saved_bin
         saved_bin=$(cat "${PYTHON_BIN_FILE}")
@@ -62,6 +70,52 @@ get_python_path() {
         fi
     done
     echo "/usr/bin/${PYTHON_BIN_NAME}"
+}
+
+# 读取宿主机当前时区名称（仅用于定时任务提示信息，失败时回退为 UTC）
+_get_host_timezone() {
+    if command -v timedatectl &>/dev/null; then
+        local tz
+        tz=$(timedatectl show --property=Timezone --value 2>/dev/null)
+        if [[ -n "$tz" ]]; then
+            echo "$tz"
+            return
+        fi
+    fi
+    if [[ -f /etc/timezone ]]; then
+        local tz_file
+        tz_file=$(tr -d ' \t\r\n' < /etc/timezone 2>/dev/null)
+        if [[ -n "$tz_file" ]]; then
+            echo "$tz_file"
+            return
+        fi
+    fi
+    date +%Z 2>/dev/null || echo "UTC"
+}
+
+# 从现有 systemd timer 的 OnCalendar= 配置中提取小时数（兼容前导零、非整点与显式时区）
+_get_timer_hour() {
+    local timer_file="/etc/systemd/system/${SERVICE_NAME}.timer"
+    if [[ ! -f "$timer_file" ]]; then
+        echo "10"
+        return
+    fi
+    local raw_hour
+    raw_hour=$(awk '
+        /^OnCalendar=/ {
+            if (match($0, /[0-9][0-9]?:[0-9][0-9]:[0-9][0-9]/)) {
+                t = substr($0, RSTART, RLENGTH)
+                sub(/:.*/, "", t)
+                print t + 0
+                exit
+            }
+        }
+    ' "$timer_file" 2>/dev/null)
+    if [[ "$raw_hour" =~ ^[0-9]+$ ]] && [[ "$raw_hour" -ge 0 && "$raw_hour" -le 23 ]]; then
+        echo "$raw_hour"
+    else
+        echo "10"
+    fi
 }
 
 get_compose_cmd() {
@@ -143,35 +197,72 @@ _count_accounts() {
     ' "${CONFIG_FILE}"
 }
 
-# 读取指定完整键的值
+# 读取指定完整键的值：
+# - 若值由双引号包裹，则逐字符反转义 \" 与 \\（与 _set_raw_key 及 euser_renew.py 内置逐行解析器严格对称）；
+# - 若未加引号，则原样返回以兼容旧版 config.env。
 _get_raw_key() {
     local key=$1
     [[ ! -f "${CONFIG_FILE}" ]] && return
     KEY="$key" awk '
-        BEGIN { prefix = ENVIRON["KEY"] "="; plen = length(prefix) }
-        index($0, prefix) == 1 { val = substr($0, plen + 1) }
-        END { if (val != "") print val }
+        BEGIN { prefix = ENVIRON["KEY"] "="; plen = length(prefix); found = 0 }
+        index($0, prefix) == 1 {
+            val = substr($0, plen + 1)
+            found = 1
+        }
+        END {
+            if (!found || val == "") exit
+            # 仅当首尾为双引号时按字面逐字符反转义 \" 与 \\，避免两次 gsub 导致 \\" 顺序错乱
+            if (length(val) >= 2 && substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") {
+                inner = substr(val, 2, length(val) - 2)
+                out = ""
+                n = length(inner)
+                for (i = 1; i <= n; i++) {
+                    ch = substr(inner, i, 1)
+                    if (ch == "\\" && i < n) {
+                        nxt = substr(inner, i + 1, 1)
+                        if (nxt == "\\" || nxt == "\"") {
+                            out = out nxt
+                            i++
+                            continue
+                        }
+                    }
+                    out = out ch
+                }
+                val = out
+            }
+            print val
+        }
     ' "${CONFIG_FILE}"
 }
 
-# 设置指定完整键的值（原子替换并保持 600 权限）
+# 设置指定完整键的值（原子替换并保持 600 权限）：
+# 统一使用双引号包裹并转义 \ 与 "，配合 euser_renew.py 内置逐行解析器
+# 彻底避免 \ / " / ' / $ / # / 首尾空格 等特殊字符在 systemd/Docker 解析时静默变形。
 _set_raw_key() {
     local key=$1
     local value=$2
     touch "${CONFIG_FILE}"
     chmod 600 "${CONFIG_FILE}"
     KEY="$key" VAL="$value" awk '
-        BEGIN { prefix = ENVIRON["KEY"] "="; found = 0 }
+        BEGIN {
+            prefix = ENVIRON["KEY"] "="
+            escaped = ENVIRON["VAL"]
+            # 先转义反斜杠，再转义双引号，避免二次转义
+            gsub(/\\/, "\\\\", escaped)
+            gsub(/"/, "\\\"", escaped)
+            formatted = prefix "\"" escaped "\""
+            found = 0
+        }
         index($0, prefix) == 1 {
             if (!found) {
-                print prefix ENVIRON["VAL"]
+                print formatted
                 found = 1
             }
             next
         }
         { print }
         END {
-            if (!found) print prefix ENVIRON["VAL"]
+            if (!found) print formatted
         }
     ' "${CONFIG_FILE}" > "${CONFIG_FILE}.tmp" \
         && chmod 600 "${CONFIG_FILE}.tmp" \
@@ -258,6 +349,7 @@ configure_env() {
     local -a acc_passwords=()
     local -a acc_pin_emails=()
     local -a acc_pin_passes=()
+    local -a acc_imap_servers=()
     local account_index=1
 
     print_info "=== EUserv 账号配置（支持任意多个账号）==="
@@ -265,13 +357,14 @@ configure_env() {
 
     while true; do
         print_info "--- 账号 #${account_index} ---"
-        local acc_email acc_password acc_pin_email acc_pin_pass
+        local acc_email acc_password acc_pin_email acc_pin_pass acc_imap_server
         read -rp "  EUserv 登录邮箱: " acc_email
         read -rsp "  EUserv 登录密码: " acc_password
         echo ""
         read -rp "  接收PIN的邮箱 (直接回车则与登录邮箱相同): " acc_pin_email
         read -rsp "  接收PIN邮箱的IMAP/应用专用密码 (直接回车则与登录密码相同): " acc_pin_pass
         echo ""
+        read -rp "  自定义 IMAP 服务器 (直接回车则自动推断): " acc_imap_server
 
         if [[ -z "$acc_email" || -z "$acc_password" ]]; then
             print_warning "登录邮箱和登录密码不能为空，请重新输入"
@@ -282,6 +375,7 @@ configure_env() {
         acc_passwords+=("$acc_password")
         acc_pin_emails+=("$acc_pin_email")
         acc_pin_passes+=("$acc_pin_pass")
+        acc_imap_servers+=("$acc_imap_server")
         account_index=$((account_index + 1))
 
         echo ""
@@ -307,6 +401,7 @@ configure_env() {
 # EUserv 多账号配置
 # 账号1无数字后缀，账号2起追加数字: EUSERV_EMAIL2, EUSERV_EMAIL3 ...
 # EMAIL_PIN / EMAIL_PASS / IMAP_SERVER 均为可选项；IMAP 地址默认自动推断
+# 所有键值统一使用双引号转义格式，由 euser_renew.py 内置逐行解析器安全读取
 EOF
     chmod 600 "${CONFIG_FILE}"
 
@@ -324,6 +419,9 @@ EOF
         fi
         if [[ -n "${acc_pin_emails[$i]}" && "${acc_pin_emails[$i]}" != "${acc_emails[$i]}" ]]; then
             _set_raw_key "EMAIL_PIN${sfx}" "${acc_pin_emails[$i]}"
+        fi
+        if [[ -n "${acc_imap_servers[$i]}" ]]; then
+            _set_raw_key "IMAP_SERVER${sfx}" "${acc_imap_servers[$i]}"
         fi
     done
 
@@ -364,6 +462,8 @@ EOF
 create_docker_compose() {
     local run_hour=$1
     print_info "创建 docker-compose 配置..."
+    # 以只读方式挂载 config.env 并通过 EUSERV_ENV_FILE 交由 euser_renew.py 内置逐行解析器统一解析，
+    # 避免 Docker Compose env_file 与 systemd EnvironmentFile 对特殊字符的处理差异。
     cat > "${COMPOSE_FILE}" <<EOF
 services:
   euserv-renew:
@@ -372,13 +472,13 @@ services:
       dockerfile: Dockerfile
     container_name: euserv-renew
     restart: "no"
-    env_file:
-      - config.env
     volumes:
       - ./cookies:/app/cookies
+      - ./config.env:/app/config.env:ro
       - ./euser_renew.py:/app/euser_renew.py:ro
     environment:
       - TZ=Asia/Shanghai
+      - EUSERV_ENV_FILE=/app/config.env
     security_opt:
       - no-new-privileges:true
     labels:
@@ -409,7 +509,12 @@ install_docker() {
     fi
 }
 
+# 在 Debian/Ubuntu 系统上自动安装 Python 3.12（非 Debian 系直接提示改用 Docker 模式）
 _do_install_python312() {
+    if ! command -v apt-get &>/dev/null; then
+        print_error "当前系统未检测到 apt-get（自动安装仅支持 Debian / Ubuntu）；请改用 Docker 模式，或手动安装 Python 3.10~3.12 后重试"
+        return 1
+    fi
     # shellcheck disable=SC1091
     . /etc/os-release 2>/dev/null
     local os_id="${ID:-unknown}"
@@ -417,8 +522,7 @@ _do_install_python312() {
     print_info "系统: ${os_id} ${os_codename}"
     apt-get update -qq 2>/dev/null || true
 
-    if apt-get install -y python3.12 python3-pip 2>/dev/null; then
-        apt-get install -y python3.12-distutils 2>/dev/null || true
+    if apt-get install -y python3.12 python3.12-venv python3-pip 2>/dev/null; then
         PYTHON_BIN_NAME="python3.12"
         print_success "Python 3.12 安装完成（系统源）"
         return 0
@@ -427,27 +531,30 @@ _do_install_python312() {
         apt-get install -y software-properties-common -qq
         add-apt-repository -y ppa:deadsnakes/ppa
         apt-get update -qq
-        if apt-get install -y python3.12 python3.12-distutils python3.12-venv python3-pip; then
+        if apt-get install -y python3.12 python3.12-venv python3-pip; then
             PYTHON_BIN_NAME="python3.12"
             print_success "Python 3.12 安装完成（deadsnakes）"
             return 0
         fi
     fi
-    if [[ "$os_id" == "debian" ]]; then
-        echo "deb http://deb.debian.org/debian ${os_codename}-backports main" \
-            > /etc/apt/sources.list.d/backports.list
-        apt-get update -qq
-        if apt-get install -y -t "${os_codename}-backports" python3.12 python3-pip 2>/dev/null; then
-            apt-get install -y -t "${os_codename}-backports" python3.12-distutils 2>/dev/null || true
+    if [[ "$os_id" == "debian" && -n "$os_codename" && "$os_codename" != "unknown" ]]; then
+        # 使用独立源文件，避免覆盖用户已有的 backports.list；失败时自动清理
+        local bp_file="/etc/apt/sources.list.d/euserv-backports.list"
+        echo "deb http://deb.debian.org/debian ${os_codename}-backports main" > "$bp_file"
+        apt-get update -qq 2>/dev/null || true
+        if apt-get install -y -t "${os_codename}-backports" python3.12 python3.12-venv python3-pip 2>/dev/null; then
             PYTHON_BIN_NAME="python3.12"
             print_success "Python 3.12 安装完成（backports）"
             return 0
         fi
+        rm -f "$bp_file"
+        apt-get update -qq 2>/dev/null || true
     fi
     print_error "无法自动安装 Python 3.12，建议改用 Docker 模式"
     return 1
 }
 
+# 检测/安装兼容的 Python（3.10~3.12），并创建项目独立虚拟环境 .venv 安装依赖（避免污染系统全局包）
 install_python() {
     print_info "检测 Python 环境..."
 
@@ -469,7 +576,7 @@ install_python() {
     done
 
     if [[ -n "$existing_python" ]]; then
-        print_success "检测到兼容版本 Python 3.${existing_ver_minor} (${existing_python})，跳过安装"
+        print_success "检测到兼容版本 Python 3.${existing_ver_minor} (${existing_python})，跳过系统安装"
         PYTHON_BIN_NAME="$existing_python"
     else
         _do_install_python312 || exit 1
@@ -482,15 +589,36 @@ install_python() {
 
     echo "${PYTHON_BIN_NAME}" > "${PYTHON_BIN_FILE}"
 
-    if ! "${PYTHON_BIN_NAME}" -m pip --version &>/dev/null 2>&1; then
-        apt-get install -y python3-pip -qq 2>/dev/null || \
-        curl -fsSL https://bootstrap.pypa.io/get-pip.py | "${PYTHON_BIN_NAME}"
+    # 确保 venv 模块可用（部分精简 Debian/Ubuntu 镜像默认未安装 python3-venv）
+    if ! "${PYTHON_BIN_NAME}" -m venv --help &>/dev/null 2>&1; then
+        if command -v apt-get &>/dev/null; then
+            print_info "安装 Python venv 模块..."
+            apt-get update -qq 2>/dev/null || true
+            local py_ver
+            py_ver=$("${PYTHON_BIN_NAME}" -c "import sys; print('{}.{}'.format(*sys.version_info[:2]))" 2>/dev/null)
+            apt-get install -y "python${py_ver}-venv" 2>/dev/null \
+                || apt-get install -y python3-venv 2>/dev/null \
+                || true
+        fi
+    fi
+
+    # 创建或复用独立虚拟环境 .venv，彻底隔离依赖版本（如 numpy/Pillow）
+    if [[ ! -x "${VENV_PYTHON}" ]]; then
+        print_info "创建独立 Python 虚拟环境: ${VENV_DIR} ..."
+        if ! "${PYTHON_BIN_NAME}" -m venv "${VENV_DIR}"; then
+            print_error "创建虚拟环境失败，请确认已安装 python3-venv，或改用 Docker 模式"
+            exit 1
+        fi
     fi
 
     if [[ -f "${INSTALL_DIR}/requirements.txt" ]]; then
-        "${PYTHON_BIN_NAME}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
-        || "${PYTHON_BIN_NAME}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" --break-system-packages
-        print_success "Python 依赖安装完成"
+        print_info "在虚拟环境中安装 Python 依赖..."
+        "${VENV_PYTHON}" -m pip install -q --upgrade pip
+        if ! "${VENV_PYTHON}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt"; then
+            print_error "Python 依赖安装失败，请检查网络或改用 Docker 模式"
+            exit 1
+        fi
+        print_success "Python 依赖安装完成（已隔离至 ${VENV_DIR}）"
     else
         print_error "requirements.txt 不存在"
         exit 1
@@ -498,20 +626,42 @@ install_python() {
     print_success "Python 路径: $(get_python_path)"
 }
 
+# 生成 systemd timer 文件：
+# - 优先在 OnCalendar 中显式指定 Asia/Shanghai 时区（避免海外 UTC VPS 时差误解）；
+# - 老版本 systemd 不支持内联时区时自动降级并提示宿主机实际时区；
+# - 统一添加 RandomizedDelaySec=15m 随机错峰，避开整点拥堵。
 write_systemd_timer() {
     local run_hour=$1
+    local padded_hour
+    padded_hour=$(printf "%02d" "$((10#${run_hour}))")
+    local calendar_spec="*-*-* ${padded_hour}:00:00"
+    local tz_note=""
+
+    if command -v systemd-analyze &>/dev/null \
+        && systemd-analyze calendar "*-*-* ${padded_hour}:00:00 Asia/Shanghai" &>/dev/null 2>&1; then
+        calendar_spec="*-*-* ${padded_hour}:00:00 Asia/Shanghai"
+        tz_note="北京时间 ${padded_hour}:00~${padded_hour}:15 随机错峰"
+    else
+        local host_tz
+        host_tz=$(_get_host_timezone)
+        tz_note="宿主机时区(${host_tz}) ${padded_hour}:00~${padded_hour}:15 随机错峰"
+        print_warning "当前 systemd 不支持内联时区，定时任务将按宿主机时区 (${host_tz}) 执行"
+    fi
+
     cat > "/etc/systemd/system/${SERVICE_NAME}.timer" <<EOF
 [Unit]
 Description=EUserv Auto Renew Timer
 Requires=${SERVICE_NAME}.service
 
 [Timer]
-OnCalendar=*-*-* ${run_hour}:00:00
+OnCalendar=${calendar_spec}
+RandomizedDelaySec=15m
 Persistent=true
 
 [Install]
 WantedBy=timers.target
 EOF
+    TIMER_DESC="${tz_note}"
 }
 
 setup_docker_cron() {
@@ -540,13 +690,15 @@ EOF
     systemctl daemon-reload
     systemctl enable "${SERVICE_NAME}.timer"
     systemctl restart "${SERVICE_NAME}.timer"
-    print_success "Docker 模式定时任务设置完成（每天 ${run_hour}:00）"
+    print_success "Docker 模式定时任务设置完成（每天 ${TIMER_DESC}）"
 }
 
 setup_python_cron() {
     local run_hour=$1
     local python_path
     python_path=$(get_python_path)
+    # 通过 EUSERV_ENV_FILE 交由 euser_renew.py 内置逐行解析器统一解析 config.env，
+    # 不再使用 systemd EnvironmentFile，避免反斜杠/引号/空格等特殊字符被 systemd 静默变形。
     cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=EUserv Auto Renew Service (Python)
@@ -556,7 +708,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=${INSTALL_DIR}
-EnvironmentFile=${CONFIG_FILE}
+Environment="EUSERV_ENV_FILE=${CONFIG_FILE}"
 ExecStart=${python_path} ${INSTALL_DIR}/euser_renew.py
 StandardOutput=journal
 StandardError=journal
@@ -569,10 +721,10 @@ EOF
     systemctl daemon-reload
     systemctl enable "${SERVICE_NAME}.timer"
     systemctl restart "${SERVICE_NAME}.timer"
-    print_success "Python 模式定时任务设置完成（每天 ${run_hour}:00）"
+    print_success "Python 模式定时任务设置完成（每天 ${TIMER_DESC}）"
 }
 
-# 实时输出 Python systemd oneshot 执行日志
+# 实时输出 Python systemd oneshot 执行日志，并明确汇报退出状态
 run_python_service_with_live_logs() {
     journalctl -u "${SERVICE_NAME}.service" -f -n 0 --no-pager &
     local log_pid=$!
@@ -581,9 +733,15 @@ run_python_service_with_live_logs() {
     sleep 1
     kill "$log_pid" 2>/dev/null
     wait "$log_pid" 2>/dev/null
+    if [[ "$exit_code" -eq 0 ]]; then
+        print_success "本次续期任务执行成功（退出码: 0）"
+    else
+        print_error "本次续期任务执行失败（退出码: ${exit_code}），请检查上方日志"
+    fi
     return $exit_code
 }
 
+# 配置快捷管理命令 dj（下载时采用临时文件原子替换并校验失败情况）
 install_command_link() {
     print_info "配置快捷管理命令 dj..."
     if [[ -f "$0" ]] && grep -q "EUserv 自动续期一键部署与管理脚本" "$0" 2>/dev/null; then
@@ -591,7 +749,14 @@ install_command_link() {
             cp "$0" "${MANAGE_SCRIPT}"
         fi
     else
-        curl -fsSL "${GITHUB_REPO}/install.sh" -o "${MANAGE_SCRIPT}"
+        if curl -fsSL "${GITHUB_REPO}/install.sh" -o "${MANAGE_SCRIPT}.tmp"; then
+            chmod 700 "${MANAGE_SCRIPT}.tmp"
+            mv "${MANAGE_SCRIPT}.tmp" "${MANAGE_SCRIPT}"
+        else
+            rm -f "${MANAGE_SCRIPT}.tmp"
+            print_error "管理脚本下载失败，请检查网络连接"
+            return 1
+        fi
     fi
     chmod 700 "${MANAGE_SCRIPT}"
     ln -sf "${MANAGE_SCRIPT}" "${COMMAND_LINK}"
@@ -657,6 +822,34 @@ _add_account() {
     print_success "账号 #${new_idx} 已添加: ${new_email}"
 }
 
+# 计算指定字符串的 MD5（优先使用 md5sum，回退使用 Python）
+_md5_hex() {
+    local text=$1
+    if command -v md5sum &>/dev/null; then
+        printf '%s' "$text" | md5sum | awk '{print $1}'
+    else
+        local py_path
+        py_path=$(get_python_path)
+        "$py_path" -c "import hashlib, sys; print(hashlib.md5(sys.argv[1].encode('utf-8')).hexdigest())" "$text" 2>/dev/null || true
+    fi
+}
+
+# 清理被删除账号在 cookies/ 下残留的信任设备 Cookie 文件（兼容小写 MD5、原始大小写 MD5 及旧版邮箱文件名）
+_cleanup_account_cookies() {
+    local email=$1
+    local cookie_dir="${INSTALL_DIR}/cookies"
+    [[ -z "$email" || ! -d "$cookie_dir" ]] && return
+
+    local lower_email lower_hash raw_hash
+    lower_email=$(printf '%s' "$email" | tr '[:upper:]' '[:lower:]')
+    lower_hash=$(_md5_hex "$lower_email")
+    raw_hash=$(_md5_hex "$email")
+
+    [[ -n "$lower_hash" ]] && rm -f "${cookie_dir}/${lower_hash}.json"
+    [[ -n "$raw_hash" && "$raw_hash" != "$lower_hash" ]] && rm -f "${cookie_dir}/${raw_hash}.json"
+    rm -f "${cookie_dir}/${email}.json"
+}
+
 _delete_account() {
     echo ""
     local count
@@ -678,6 +871,7 @@ _delete_account() {
     [[ "$confirm" != "y" && "$confirm" != "Y" ]] && return
 
     _delete_account_fields "$del_idx"
+    _cleanup_account_cookies "$del_email"
 
     local j=$del_idx
     while [[ $j -lt $count ]]; do
@@ -685,7 +879,7 @@ _delete_account() {
         j=$((j + 1))
     done
 
-    print_success "账号 #${del_idx} (${del_email}) 已删除，剩余 $((count - 1)) 个账号"
+    print_success "账号 #${del_idx} (${del_email}) 已删除并清理关联 Cookie，剩余 $((count - 1)) 个账号"
 }
 
 _edit_account() {
@@ -777,23 +971,75 @@ _change_notify() {
     print_success "推送配置已更新"
 }
 
+# 修改全局高级运行参数（并发线程、登录重试次数、自动确认客户资料日期）
+_change_advanced() {
+    echo ""
+    print_info "--- 修改高级运行参数（直接回车保持不变，输入 - 恢复默认值）---"
+    local cur_workers cur_retries cur_days
+    cur_workers=$(_get_raw_key "MAX_WORKERS")
+    cur_retries=$(_get_raw_key "MAX_LOGIN_RETRIES")
+    cur_days=$(_get_raw_key "UPDATE_INFO_DAYS")
+
+    echo "  当前 MAX_WORKERS: ${cur_workers:-（默认 3）}"
+    echo "  当前 MAX_LOGIN_RETRIES: ${cur_retries:-（默认 5）}"
+    echo "  当前 UPDATE_INFO_DAYS: ${cur_days:-（默认 2,22）}"
+    echo ""
+
+    local v
+    read -rp "MAX_WORKERS (并发线程数，正整数): " v
+    if [[ "$v" == "-" ]]; then
+        _delete_raw_key "MAX_WORKERS"
+    elif [[ -n "$v" ]]; then
+        if [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
+            _set_raw_key "MAX_WORKERS" "$v"
+        else
+            print_warning "MAX_WORKERS 必须为正整数，已跳过修改"
+        fi
+    fi
+
+    read -rp "MAX_LOGIN_RETRIES (登录最大重试次数，正整数): " v
+    if [[ "$v" == "-" ]]; then
+        _delete_raw_key "MAX_LOGIN_RETRIES"
+    elif [[ -n "$v" ]]; then
+        if [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
+            _set_raw_key "MAX_LOGIN_RETRIES" "$v"
+        else
+            print_warning "MAX_LOGIN_RETRIES 必须为正整数，已跳过修改"
+        fi
+    fi
+
+    read -rp "UPDATE_INFO_DAYS (每月资料确认日期，柏林时区，如 2,22): " v
+    if [[ "$v" == "-" ]]; then
+        _delete_raw_key "UPDATE_INFO_DAYS"
+    elif [[ -n "$v" ]]; then
+        if [[ "$v" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            _set_raw_key "UPDATE_INFO_DAYS" "$v"
+        else
+            print_warning "UPDATE_INFO_DAYS 格式应为逗号分隔数字（如 2,22），已跳过修改"
+        fi
+    fi
+
+    print_success "高级参数配置已更新"
+}
+
 manage_accounts() {
     while true; do
         echo ""
-        echo "===== 账号管理 ====="
+        echo "===== 账号与参数管理 ====="
         echo ""
         _list_accounts
         echo ""
         echo "  a. 添加账号    d. 删除账号    e. 修改账号"
-        echo "  n. 修改推送配置    q. 返回主菜单"
+        echo "  n. 修改推送配置    g. 修改高级参数    q. 返回主菜单"
         echo ""
         local sub
-        read -rp "请选择操作 [a/d/e/n/q]: " sub
+        read -rp "请选择操作 [a/d/e/n/g/q]: " sub
         case "$sub" in
             a|A) _add_account ;;
             d|D) _delete_account ;;
             e|E) _edit_account ;;
             n|N) _change_notify ;;
+            g|G) _change_advanced ;;
             q|Q) break ;;
             *) echo "无效选择" ;;
         esac
@@ -856,12 +1102,12 @@ restart_service() {
 change_schedule() {
     echo ""
     local new_hour
-    read -rp "请输入新的每天执行时间 (0-23，建议 8-22 避开德国跨日时差): " new_hour
+    read -rp "请输入新的每天执行小时 (0-23，北京时间；将在该小时后 0-15 分钟内随机错峰): " new_hour
     if [[ "$new_hour" =~ ^[0-9]+$ ]] && [[ "$new_hour" -ge 0 && "$new_hour" -le 23 ]]; then
         write_systemd_timer "$new_hour"
         systemctl daemon-reload
         systemctl restart "${SERVICE_NAME}.timer"
-        print_success "执行时间已修改为每天 ${new_hour}:00"
+        print_success "执行时间已修改为每天 ${TIMER_DESC}"
     else
         print_warning "无效的时间，请输入 0-23 之间的整数"
     fi
@@ -893,16 +1139,23 @@ update_script() {
             print_success "管理面板脚本 (dj) 已同步更新"
         else
             rm -f "${MANAGE_SCRIPT}.new"
+            print_warning "管理面板脚本更新失败，保留当前版本"
         fi
 
-        local mode compose_cmd
+        local mode compose_cmd cur_hour
         mode=$(get_run_mode)
         compose_cmd=$(get_compose_cmd)
+        cur_hour=$(_get_timer_hour)
+
         if [[ "$mode" == "python" ]]; then
-            local py_path
-            py_path=$(get_python_path)
-            "${py_path}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
-            || "${py_path}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" --break-system-packages
+            # 兼容老版本升级：若尚无独立 .venv 则自动初始化，否则直接在 .venv 内增量更新依赖
+            if [[ ! -x "${VENV_PYTHON}" ]]; then
+                print_info "检测到尚未启用独立虚拟环境，正在自动迁移至 ${VENV_DIR} ..."
+                install_python
+            else
+                "${VENV_PYTHON}" -m pip install -q -r "${INSTALL_DIR}/requirements.txt" \
+                    || print_warning "虚拟环境依赖更新出现警告，请留意日志"
+            fi
         fi
 
         local r
@@ -910,13 +1163,15 @@ update_script() {
         if [[ "$r" != "n" && "$r" != "N" ]]; then
             if [[ "$mode" == "docker" ]]; then
                 create_dockerfile
-                local cur_hour
-                cur_hour=$(grep "OnCalendar=" "/etc/systemd/system/${SERVICE_NAME}.timer" 2>/dev/null \
-                    | sed 's/.*\*-\*-\* \([0-9]*\):00:00/\1/')
-                create_docker_compose "${cur_hour:-10}"
+                create_docker_compose "$cur_hour"
                 (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" down && ${compose_cmd} -f "${COMPOSE_FILE}" build)
+                setup_docker_cron "$cur_hour"
+            elif [[ "$mode" == "python" ]]; then
+                # 同步刷新 service 与 timer（自动升级为 .venv + EUSERV_ENV_FILE + 错峰时区 timer）
+                setup_python_cron "$cur_hour"
+            else
+                systemctl restart "${SERVICE_NAME}.timer" 2>/dev/null || true
             fi
-            systemctl restart "${SERVICE_NAME}.timer"
             print_success "服务已更新并重启"
         fi
     fi
@@ -929,9 +1184,7 @@ switch_mode() {
     echo "===== 切换运行模式 ====="
     local current_mode run_hour
     current_mode=$(get_run_mode)
-    run_hour=$(grep "OnCalendar=" "/etc/systemd/system/${SERVICE_NAME}.timer" 2>/dev/null \
-        | sed 's/.*\*-\*-\* \([0-9]*\):00:00/\1/')
-    run_hour=${run_hour:-10}
+    run_hour=$(_get_timer_hour)
 
     echo "当前模式: ${current_mode}"
     echo ""
@@ -961,6 +1214,9 @@ switch_mode() {
                 sleep 2
                 return
             fi
+            # 先停止旧定时器与任务，避免切换过程中并发触发
+            systemctl stop "${SERVICE_NAME}.timer" 2>/dev/null
+            systemctl stop "${SERVICE_NAME}.service" 2>/dev/null
             local compose_cmd
             compose_cmd=$(get_compose_cmd)
             [[ -f "${COMPOSE_FILE}" ]] && (cd "${INSTALL_DIR}" && ${compose_cmd} -f "${COMPOSE_FILE}" down 2>/dev/null)
@@ -1015,7 +1271,7 @@ show_menu() {
             *)      mode_display="未配置" ;;
         esac
         echo "======================================"
-        echo " EUserv 自动续期管理面板 V2.3"
+        echo " EUserv 自动续期管理面板 V2.4"
         echo "======================================"
         echo " 当前运行模式: ${mode_display}"
         echo " 已配置账号数: ${acc_count} 个"
@@ -1066,7 +1322,7 @@ choose_run_mode() {
 
 install() {
     check_root
-    print_info "开始安装 EUserv 自动续期服务 V2.3..."
+    print_info "开始安装 EUserv 自动续期服务 V2.4..."
     echo ""
 
     if [[ -d "${INSTALL_DIR}" ]] || [[ -L "${COMMAND_LINK}" ]] || [[ -f "${COMMAND_LINK}" ]] || \
@@ -1088,7 +1344,7 @@ install() {
 
     echo ""
     local run_hour
-    read -rp "请输入每天执行续期的小时 (0-23，默认 10，即北京时间 10:00): " run_hour
+    read -rp "请输入每天执行续期的小时 (0-23，默认 10，北京时间，将在该小时后 0-15 分钟内随机错峰): " run_hour
     run_hour=${run_hour:-10}
     if ! [[ "$run_hour" =~ ^[0-9]+$ ]] || [[ "$run_hour" -lt 0 || "$run_hour" -gt 23 ]]; then
         print_warning "无效时间，使用默认值 10"
@@ -1109,10 +1365,10 @@ install() {
 
     echo ""
     print_success "======================================"
-    print_success " EUserv 自动续期服务安装完成 V2.3"
+    print_success " EUserv 自动续期服务安装完成 V2.4"
     print_success "======================================"
     echo " 运行模式: $(get_run_mode)"
-    echo " 执行时间: 每天 ${run_hour}:00"
+    echo " 执行时间: 每天 ${TIMER_DESC:-${run_hour}:00}"
     echo " 快捷命令: dj"
     echo ""
     local test_now
